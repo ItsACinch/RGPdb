@@ -15,6 +15,10 @@ pub enum TransitionError {
     Io(#[from] std::io::Error),
     #[error("corrupt snapshot: {0}")]
     Corrupt(String),
+    #[error(transparent)]
+    DepthProfile(#[from] crate::depth_profile::DepthProfileError),
+    #[error(transparent)]
+    Reranker(#[from] crate::reranker::RerankerError),
 }
 
 /// Knobs for how learned evidence turns into a similarity matrix.

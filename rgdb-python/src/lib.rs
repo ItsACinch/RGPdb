@@ -138,8 +138,10 @@ impl PyEngine {
     }
 
     #[staticmethod]
-    fn load(graph: &PyGraph, path: &str) -> PyResult<Self> {
-        RgdbEngine::load(graph.inner.clone(), path)
+    #[pyo3(signature = (graph, path, reranker_enabled=false))]
+    fn load(graph: &PyGraph, path: &str, reranker_enabled: bool) -> PyResult<Self> {
+        let ecfg = EngineConfig { reranker_enabled, ..EngineConfig::default() };
+        RgdbEngine::load_with_engine_config(graph.inner.clone(), path, ecfg)
             .map(|inner| PyEngine { inner })
             .map_err(|e| pyo3::exceptions::PyValueError::new_err(format!("{e}")))
     }

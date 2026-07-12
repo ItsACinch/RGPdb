@@ -95,6 +95,14 @@ pub struct RgdbEngine {
     reranker: Mutex<Reranker>,
 }
 
+// Manual (not derived) so this doesn't force Debug through QueryContext/LayeredResult/
+// RelationVocab; only needed so `Result<RgdbEngine, _>::unwrap_err()` compiles in tests.
+impl std::fmt::Debug for RgdbEngine {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RgdbEngine").finish_non_exhaustive()
+    }
+}
+
 impl RgdbEngine {
     /// `vocab_prior` supplies both the relation names and the prior matrix.
     /// Use `RelationVocab::with_names_uniform(names)` for the do-no-harm default.
@@ -133,21 +141,59 @@ impl RgdbEngine {
         }
     }
 
-    /// Restore learned state from a sidecar, validating relation coverage.
+    /// Restore learned state from sidecars, validating relation coverage.
+    /// The returned engine uses `EngineConfig::default()`; use
+    /// `load_with_engine_config` to resume a trained engine with its flags on.
     pub fn load(graph: Graph, path: &str) -> Result<Self, TransitionError> {
+        Self::load_with_engine_config(graph, path, EngineConfig::default())
+    }
+
+    /// As `load`, but with a caller-supplied `EngineConfig`. Restores the
+    /// transition store (required) plus the depth-profile and reranker sidecars.
+    /// Sidecar contract: **absent => keep the fresh default** (backward compat
+    /// with old single-file saves); **present => must load and match** the
+    /// graph's relation count and `max_depth = 4`, else `Corrupt`.
+    pub fn load_with_engine_config(
+        graph: Graph,
+        path: &str,
+        engine_cfg: EngineConfig,
+    ) -> Result<Self, TransitionError> {
         let store = TransitionStore::load(path)?;
-        // Only enforce coverage when the graph actually uses relations. An edgeless
-        // graph vacuously satisfies any vocabulary, including an empty one.
         if let Some(graph_max) = graph.edge_props().iter().map(|e| e.relation as usize).max() {
             if store.len() <= graph_max {
-                return Err(TransitionError::RelationCoverage {
-                    store_len: store.len(),
-                    graph_max,
-                });
+                return Err(TransitionError::RelationCoverage { store_len: store.len(), graph_max });
             }
         }
         let vocab = store.derive_vocab();
-        Ok(Self::assemble(graph, store, vocab, EngineConfig::default()))
+        let engine = Self::assemble(graph, store, vocab, engine_cfg);
+        let n_relations = engine.vocab().names().len();
+
+        let dp_path = format!("{path}.depthprofile");
+        if std::path::Path::new(&dp_path).exists() {
+            let dp = DepthProfileStore::load(&dp_path)?;
+            if dp.max_depth() != 4 {
+                return Err(TransitionError::Corrupt(format!(
+                    "depth-profile sidecar max_depth={} but engine uses 4",
+                    dp.max_depth()
+                )));
+            }
+            *engine.depth_profile.lock().unwrap() = dp;
+        }
+
+        let rr_path = format!("{path}.reranker");
+        if std::path::Path::new(&rr_path).exists() {
+            let rr = Reranker::load(&rr_path)?;
+            if rr.n_relations() != n_relations || rr.max_depth() != 4 {
+                return Err(TransitionError::Corrupt(format!(
+                    "reranker sidecar shape (n_relations={}, max_depth={}) mismatches engine \
+                     (n_relations={n_relations}, max_depth=4)",
+                    rr.n_relations(),
+                    rr.max_depth()
+                )));
+            }
+            *engine.reranker.lock().unwrap() = rr;
+        }
+        Ok(engine)
     }
 
     pub fn graph(&self) -> &Graph { &self.graph }
@@ -345,7 +391,10 @@ impl RgdbEngine {
     }
 
     pub fn save(&self, path: &str) -> Result<(), TransitionError> {
-        self.store.lock().unwrap().save(path)
+        self.store.lock().unwrap().save(path)?;
+        self.depth_profile.lock().unwrap().save(&format!("{path}.depthprofile"))?;
+        self.reranker.lock().unwrap().save(&format!("{path}.reranker"))?;
+        Ok(())
     }
 }
 
@@ -485,6 +534,8 @@ mod tests {
         let e2 = RgdbEngine::load(g, path).unwrap();
         assert_eq!(e2.counts_snapshot(), e.counts_snapshot());
         let _ = std::fs::remove_file(path);
+        let _ = std::fs::remove_file(format!("{path}.depthprofile"));
+        let _ = std::fs::remove_file(format!("{path}.reranker"));
     }
 
     #[test]
@@ -729,6 +780,87 @@ mod tests {
             after.ranked, cold_ranked,
             "reranker_enabled = false must leave the diffusion ranking untouched by feedback"
         );
+    }
+
+    #[test]
+    fn save_load_roundtrip_preserves_reranker_and_profile() {
+        let ea = (1u32, EdgeProps { attenuation: 0.0, relation: 0, is_portal: false });
+        let eb = (2u32, EdgeProps { attenuation: 0.0, relation: 1, is_portal: false });
+        let g = Graph::from_adjacency(3, vec![vec![ea], vec![eb], vec![]], NodeProps::default()).unwrap();
+        let prior = RelationVocab::with_names_uniform(vec!["A".into(), "B".into()]);
+        let cfg = EngineConfig { depth_profile_learning: true, reranker_enabled: true, ..EngineConfig::default() };
+        let e = RgdbEngine::with_engine_config(
+            g, prior, TransitionConfig { rebuild_every_n: 0, ..TransitionConfig::default() }, cfg.clone(),
+        );
+        let p = PropagationParams { max_depth: 4, min_intensity: 0.0, depth_weights: None, schedule: Some(vec![0, 1]) };
+        for _ in 0..20 {
+            let r = e.query(&[(0, 1.0)], Some(0), Some(2), &p);
+            e.record_feedback(r.query_id, 2, 1.0).unwrap();
+        }
+        let counts_before = e.counts_snapshot();
+        let w_before: Vec<Vec<f32>> =
+            (1..=4).map(|k| e.depth_profile.lock().unwrap().weights_for(k).as_slice().to_vec()).collect();
+        let rr_before = e.reranker.lock().unwrap().snapshot();
+
+        let path = "test_engine_roundtrip_full.transitions";
+        e.save(path).unwrap();
+
+        let ea2 = (1u32, EdgeProps { attenuation: 0.0, relation: 0, is_portal: false });
+        let eb2 = (2u32, EdgeProps { attenuation: 0.0, relation: 1, is_portal: false });
+        let g2 = Graph::from_adjacency(3, vec![vec![ea2], vec![eb2], vec![]], NodeProps::default()).unwrap();
+        let e2 = RgdbEngine::load_with_engine_config(g2, path, cfg).unwrap();
+
+        assert_eq!(e2.counts_snapshot(), counts_before);
+        let w_after: Vec<Vec<f32>> =
+            (1..=4).map(|k| e2.depth_profile.lock().unwrap().weights_for(k).as_slice().to_vec()).collect();
+        assert_eq!(w_after, w_before, "depth-profile weights must survive save/load");
+        assert_eq!(e2.reranker.lock().unwrap().snapshot(), rr_before, "reranker weights must survive save/load");
+
+        let _ = std::fs::remove_file(path);
+        let _ = std::fs::remove_file(format!("{path}.depthprofile"));
+        let _ = std::fs::remove_file(format!("{path}.reranker"));
+    }
+
+    #[test]
+    fn load_without_sidecars_uses_fresh_defaults() {
+        let e = engine(0);
+        let r = e.query(&[(0, 1.0)], Some(0), None, &params());
+        e.record_feedback(r.query_id, 2, 1.0).unwrap();
+        let path = "test_engine_no_sidecars.transitions";
+        e.save(path).unwrap();
+        std::fs::remove_file(format!("{path}.depthprofile")).unwrap();
+        std::fs::remove_file(format!("{path}.reranker")).unwrap();
+
+        let ea = (1u32, EdgeProps { attenuation: 0.0, relation: 0, is_portal: false });
+        let eb = (2u32, EdgeProps { attenuation: 0.0, relation: 1, is_portal: false });
+        let g = Graph::from_adjacency(3, vec![vec![ea], vec![eb], vec![]], NodeProps::default()).unwrap();
+        let e2 = RgdbEngine::load(g, path).unwrap();
+
+        // Absent sidecars => fresh (identity) reranker: all-zero weights, zero bias.
+        let fresh = Reranker::new(2, 4, RerankerConfig::default()).snapshot();
+        assert_eq!(e2.reranker.lock().unwrap().snapshot(), fresh);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn load_errors_on_shape_incompatible_reranker() {
+        let e = engine(0); // vocab has 2 relations
+        let path = "test_engine_shape_mismatch.transitions";
+        e.save(path).unwrap();
+        // Overwrite the reranker sidecar with a different relation count.
+        Reranker::new(5, 4, RerankerConfig::default())
+            .save(&format!("{path}.reranker"))
+            .unwrap();
+
+        let ea = (1u32, EdgeProps { attenuation: 0.0, relation: 0, is_portal: false });
+        let eb = (2u32, EdgeProps { attenuation: 0.0, relation: 1, is_portal: false });
+        let g = Graph::from_adjacency(3, vec![vec![ea], vec![eb], vec![]], NodeProps::default()).unwrap();
+        let err = RgdbEngine::load(g, path).unwrap_err();
+        assert!(matches!(err, TransitionError::Corrupt(_)), "expected Corrupt, got {err:?}");
+
+        let _ = std::fs::remove_file(path);
+        let _ = std::fs::remove_file(format!("{path}.depthprofile"));
+        let _ = std::fs::remove_file(format!("{path}.reranker"));
     }
 
     #[test]

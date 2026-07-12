@@ -51,6 +51,10 @@ impl Reranker {
     }
 
     pub fn config(&self) -> RerankerConfig { self.cfg }
+    pub fn n_relations(&self) -> usize { self.n_relations }
+    pub fn max_depth(&self) -> usize { self.max_depth }
+    /// Weights and bias, for save/load roundtrip assertions.
+    pub fn snapshot(&self) -> (Vec<f32>, f32) { (self.w.clone(), self.b) }
 
     pub fn features(&self, node: NodeId, layered: &LayeredResult, graph: &Graph,
                     expected_relation: Option<RelationId>) -> Vec<f32> {
