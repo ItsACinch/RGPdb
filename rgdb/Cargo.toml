@@ -64,5 +64,5 @@ cudarc = { version = "0.18", features = ["driver", "nvrtc", "cuda-version-from-b
 criterion = "0.5"
 
 [[bench]]
-name = "directional_luminance"
+name = "propagation"
 harness = false
