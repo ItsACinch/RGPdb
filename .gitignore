@@ -56,3 +56,8 @@ rgdb-eval/data/MetaQA/
 
 # Raw MetaQA download (large; includes multi-GB audio npz)
 .metaqa/
+
+# Freebase-grounded KGQA datasets (large; no KG graph shipped, deferred — see
+# docs/superpowers/specs/2026-07-12-nontemplated-eval-design.md)
+.cwq/
+.webqsp/
