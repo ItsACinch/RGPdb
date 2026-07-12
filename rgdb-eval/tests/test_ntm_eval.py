@@ -47,3 +47,17 @@ def test_pooled_predictor_batch_and_determinism():
     assert s1 == s2                              # deterministic
     assert len(s1) == len(texts)
     assert all(isinstance(s, list) for s in s1)
+
+
+def test_end_to_end_gold_beats_none_at_3hop():
+    from rgdb_eval.end_to_end_ntm import run_end_to_end  # thin import shim, see script
+    graph = load_kb(metaqa_kb_path())
+    g, vocab, _ = N.build_graph_and_vocab(graph)
+    predA = N.fit_pooled_predictor(graph, "vanilla", hops=(3,), cap_per_hop=1200, seed=0)
+    predB = N.fit_pooled_predictor(graph, "ntm", hops=(3,), cap_per_hop=1200, seed=0)
+    res = run_end_to_end(graph, g, vocab, predA, predB, hops=(3,), limit=150)
+    cell = res["per_hop"]["3"]
+    for src in ("none@predAk", "none@goldk", "predicted-A", "predicted-B", "gold"):
+        assert 0.0 <= cell[src]["hits1"] <= 1.0
+    # steering with the gold schedule must beat no steering at the same readout depth
+    assert cell["gold"]["hits1"] >= cell["none@goldk"]["hits1"]
