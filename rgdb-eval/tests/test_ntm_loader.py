@@ -34,6 +34,21 @@ def test_alignment_guard_raises_on_mismatch(tmp_path, monkeypatch):
         m.assert_variant_aligned(3, "test")
 
 
+def test_alignment_guard_raises_on_line_count_mismatch(tmp_path, monkeypatch):
+    import rgdb_eval.metaqa as m
+    # Answer columns identical ("X") so ONLY the line-count branch can raise.
+    # Covers both directions, including ntm exactly one line longer (the zip bug).
+    for na, nb in [(2, 1), (1, 2)]:
+        base = tmp_path / f"case_{na}_{nb}"
+        ntm = base / "3-hop" / "ntm"; ntm.mkdir(parents=True)
+        van = base / "3-hop" / "vanilla"; van.mkdir(parents=True)
+        (ntm / "qa_test.txt").write_text("q [A]\tX\n" * na, encoding="utf-8")
+        (van / "qa_test.txt").write_text("q [A]\tX\n" * nb, encoding="utf-8")
+        monkeypatch.setattr(m, "_RAW_METAQA", str(base))
+        with pytest.raises(ValueError):
+            m.assert_variant_aligned(3, "test")
+
+
 def test_load_ntm_uses_ntm_text_but_vanilla_gold_relation():
     graph = load_kb(metaqa_kb_path())
     ntm_qs = load_ntm_questions(3, "test", graph, variant="ntm", limit=50)

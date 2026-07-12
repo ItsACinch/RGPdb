@@ -2,6 +2,7 @@
 from __future__ import annotations
 import os
 import re
+from itertools import zip_longest
 
 from .dataset import TypedGraph, Question
 
@@ -35,22 +36,19 @@ def assert_variant_aligned(hop: int, split: str) -> None:
     ntm_p = metaqa_qa_path(hop, "ntm", split)
     van_p = metaqa_qa_path(hop, "vanilla", split)
     with open(ntm_p, encoding="utf-8") as fa, open(van_p, encoding="utf-8") as fb:
-        i = 0
-        for la, lb in zip(fa, fb):
+        for i, (la, lb) in enumerate(zip_longest(fa, fb, fillvalue=None)):
+            if la is None or lb is None:
+                raise ValueError(
+                    f"ntm/vanilla line-count mismatch at {hop}-hop {split} line {i + 1}")
             aa = la.rstrip("\n").split("\t")
             bb = lb.rstrip("\n").split("\t")
             if len(aa) == 2 and len(bb) == 2 and aa[1] != bb[1]:
                 raise ValueError(
                     f"ntm/vanilla answer mismatch at {hop}-hop {split} line {i + 1}")
-            i += 1
-        extra_a = sum(1 for _ in fa)
-        extra_b = sum(1 for _ in fb)
-    if extra_a or extra_b:
-        raise ValueError(f"ntm/vanilla line-count mismatch at {hop}-hop {split}")
 
 
-def load_ntm_questions(hop: int, split: str, graph, variant: str = "ntm",
-                       limit: int | None = None, check_alignment: bool = True):
+def load_ntm_questions(hop: int, split: str, graph: TypedGraph, variant: str = "ntm",
+                       limit: int | None = None, check_alignment: bool = True) -> list[Question]:
     """Load MetaQA questions of a given variant, reusing the line-aligned vanilla
     gold qtype labels. When variant == 'ntm', verifies alignment first (unless
     disabled)."""
