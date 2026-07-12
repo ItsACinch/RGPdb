@@ -61,3 +61,13 @@ def test_end_to_end_gold_beats_none_at_3hop():
         assert 0.0 <= cell[src]["hits1"] <= 1.0
     # steering with the gold schedule must beat no steering at the same readout depth
     assert cell["gold"]["hits1"] >= cell["none@goldk"]["hits1"]
+
+
+def test_reranker_ab_runs_and_reports_finite_hits1():
+    from rgdb_eval.reranker_ab_ntm import train_reranker_ab
+    graph = load_kb(metaqa_kb_path())
+    g, vocab, outdeg = N.build_graph_and_vocab(graph)
+    pred = N.fit_pooled_predictor(graph, "vanilla", hops=(3,), cap_per_hop=1200, seed=0)
+    res = train_reranker_ab(graph, g, vocab, outdeg, pred, n_train=120, n_test=120)
+    for key in ("schedule_alone", "full", "lean"):
+        assert 0.0 <= res[key] <= 1.0
