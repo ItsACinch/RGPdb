@@ -256,28 +256,38 @@ pub fn propagate_layered(
 
     // Linear in seed mass (single-seed walks sum), so fan out over seeds and
     // merge the partial maps — mirrors `propagate`'s parallel reduce.
-    let (per_depth, incoming) = seeds
-        .par_iter()
-        .map(|&(seed, mass)| propagate_single_layered(graph, vocab, seed, mass, query_relation, params))
-        .reduce(
-            || (HashMap::new(), HashMap::new()),
-            |mut acc, part| {
-                let (part_pd, part_in) = part;
-                for (node, prof) in part_pd {
-                    let e = acc.0.entry(node).or_insert_with(|| vec![0.0; d_max + 1]);
-                    for (d, x) in prof.into_iter().enumerate() {
-                        e[d] += x;
+    // For 0 or 1 seeds (the dominant query shape), skip rayon's fan-out
+    // overhead and call the helper directly; a single-element reduce would
+    // produce byte-identical maps, so this is purely a latency fix.
+    let (per_depth, incoming) = if seeds.len() <= 1 {
+        match seeds.first() {
+            Some(&(seed, mass)) => propagate_single_layered(graph, vocab, seed, mass, query_relation, params),
+            None => (HashMap::new(), HashMap::new()),
+        }
+    } else {
+        seeds
+            .par_iter()
+            .map(|&(seed, mass)| propagate_single_layered(graph, vocab, seed, mass, query_relation, params))
+            .reduce(
+                || (HashMap::new(), HashMap::new()),
+                |mut acc, part| {
+                    let (part_pd, part_in) = part;
+                    for (node, prof) in part_pd {
+                        let e = acc.0.entry(node).or_insert_with(|| vec![0.0; d_max + 1]);
+                        for (d, x) in prof.into_iter().enumerate() {
+                            e[d] += x;
+                        }
                     }
-                }
-                for (node, rels) in part_in {
-                    let e = acc.1.entry(node).or_default();
-                    for (r, m) in rels {
-                        *e.entry(r).or_insert(0.0) += m;
+                    for (node, rels) in part_in {
+                        let e = acc.1.entry(node).or_default();
+                        for (r, m) in rels {
+                            *e.entry(r).or_insert(0.0) += m;
+                        }
                     }
-                }
-                acc
-            },
-        );
+                    acc
+                },
+            )
+    };
 
     let dominant_incoming = incoming
         .into_iter()
