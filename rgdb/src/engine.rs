@@ -46,9 +46,11 @@ pub struct EngineConfig {
     /// length matches the query's `max_depth + 1`; otherwise the query runs uniform.
     /// Defaults to `uniform` (all-ones), so out-of-the-box behavior is unchanged.
     pub default_depth_weights: DepthWeights,
-    /// When false (default), feedback does NOT update the depth profile, so `hop_hint`
-    /// resolves to a stable `terminal(k)`. The learned derivation is a measured dead end
-    /// at 3 hops (see docs/superpowers/specs/2026-07-11-feedback-learned-ranking-design.md);
+    /// When false (default), feedback does NOT update the depth profile AND
+    /// `load`/`load_with_engine_config` do NOT restore a persisted depth-profile
+    /// sidecar, so `hop_hint` resolves to a stable `terminal(k)`. The learned
+    /// derivation is a measured dead end at 3 hops (see
+    /// docs/superpowers/specs/2026-07-11-feedback-learned-ranking-design.md);
     /// this seam stays off until a per-node-aware derivation exists.
     pub depth_profile_learning: bool,
     /// When false (default), the reranker is neither applied in `query` nor trained in
@@ -142,17 +144,25 @@ impl RgdbEngine {
     }
 
     /// Restore learned state from sidecars, validating relation coverage.
-    /// The returned engine uses `EngineConfig::default()`; use
-    /// `load_with_engine_config` to resume a trained engine with its flags on.
+    /// The returned engine uses `EngineConfig::default()` (both learners off), so
+    /// the depth-profile sidecar is not consulted; use `load_with_engine_config`
+    /// with `depth_profile_learning`/`reranker_enabled` to resume a trained engine.
     pub fn load(graph: Graph, path: &str) -> Result<Self, TransitionError> {
         Self::load_with_engine_config(graph, path, EngineConfig::default())
     }
 
     /// As `load`, but with a caller-supplied `EngineConfig`. Restores the
-    /// transition store (required) plus the depth-profile and reranker sidecars.
+    /// transition store (required), the reranker sidecar, and — only when
+    /// `engine_cfg.depth_profile_learning` is enabled — the depth-profile sidecar.
     /// Sidecar contract: **absent => keep the fresh default** (backward compat
     /// with old single-file saves); **present => must load and match** the
     /// graph's relation count and `max_depth = 4`, else `Corrupt`.
+    /// The reranker sidecar is always validated and restored (its application is
+    /// gated at query time by `reranker_enabled`). The depth-profile sidecar is
+    /// consulted ONLY when `depth_profile_learning` is true, because `hop_hint`
+    /// applies `weights_for(k)` unconditionally; with the learner off the sidecar
+    /// is skipped entirely (not validated) and the store stays cold, so `hop_hint`
+    /// resolves to a stable `terminal(k)`.
     pub fn load_with_engine_config(
         graph: Graph,
         path: &str,
