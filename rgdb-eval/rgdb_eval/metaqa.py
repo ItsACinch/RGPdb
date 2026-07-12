@@ -7,6 +7,58 @@ from .dataset import TypedGraph, Question
 
 _TOPIC_RE = re.compile(r"\[(.+?)\]")
 
+_HERE = os.path.dirname(os.path.abspath(__file__))
+_REPO_ROOT = os.path.dirname(os.path.dirname(_HERE))
+_RAW_METAQA = os.path.join(_REPO_ROOT, ".metaqa")
+_FLAT_METAQA = os.path.join(_REPO_ROOT, "rgdb-eval", "data", "MetaQA")
+
+
+def metaqa_kb_path() -> str:
+    """Shared MetaQA knowledge base (identical under both layouts)."""
+    return os.path.join(_FLAT_METAQA, "kb.txt")
+
+
+def metaqa_qa_path(hop: int, variant: str, split: str) -> str:
+    """Question file in the raw download layout: .metaqa/<hop>-hop/<variant>/qa_<split>.txt."""
+    return os.path.join(_RAW_METAQA, f"{hop}-hop", variant, f"qa_{split}.txt")
+
+
+def metaqa_qtype_path(hop: int, split: str) -> str:
+    """Gold qtype labels (vanilla-derived; line-aligned to both variants)."""
+    return os.path.join(_FLAT_METAQA, f"qa_{split}_{hop}hop_qtype.txt")
+
+
+def assert_variant_aligned(hop: int, split: str) -> None:
+    """Fail loud if the ntm and vanilla question files for (hop, split) are not
+    line-aligned with a byte-identical answer column. A silent misalignment would
+    attach the wrong gold label to every ntm question."""
+    ntm_p = metaqa_qa_path(hop, "ntm", split)
+    van_p = metaqa_qa_path(hop, "vanilla", split)
+    with open(ntm_p, encoding="utf-8") as fa, open(van_p, encoding="utf-8") as fb:
+        i = 0
+        for la, lb in zip(fa, fb):
+            aa = la.rstrip("\n").split("\t")
+            bb = lb.rstrip("\n").split("\t")
+            if len(aa) == 2 and len(bb) == 2 and aa[1] != bb[1]:
+                raise ValueError(
+                    f"ntm/vanilla answer mismatch at {hop}-hop {split} line {i + 1}")
+            i += 1
+        extra_a = sum(1 for _ in fa)
+        extra_b = sum(1 for _ in fb)
+    if extra_a or extra_b:
+        raise ValueError(f"ntm/vanilla line-count mismatch at {hop}-hop {split}")
+
+
+def load_ntm_questions(hop: int, split: str, graph, variant: str = "ntm",
+                       limit: int | None = None, check_alignment: bool = True):
+    """Load MetaQA questions of a given variant, reusing the line-aligned vanilla
+    gold qtype labels. When variant == 'ntm', verifies alignment first (unless
+    disabled)."""
+    if check_alignment and variant == "ntm":
+        assert_variant_aligned(hop, split)
+    return load_questions(metaqa_qa_path(hop, variant, split), hop, graph,
+                          limit=limit, qtype_path=metaqa_qtype_path(hop, split))
+
 # MetaQA entity-type pair -> base relation name. The inverse-augmented loader
 # also exposes "<rel>_inv" for the reverse direction, so a qtype segment can
 # resolve in either direction.
