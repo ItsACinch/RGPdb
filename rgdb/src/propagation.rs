@@ -164,6 +164,87 @@ pub struct LayeredResult {
     pub dominant_incoming: HashMap<NodeId, RelationId>,
 }
 
+/// One seed's layered walk. Returns this seed's `per_depth` partial and its
+/// `incoming` partial (node -> relation -> mass). Merged across seeds by
+/// `propagate_layered`. Kept private; the parallel driver is the entry point.
+fn propagate_single_layered(
+    graph: &Graph,
+    vocab: &RelationVocab,
+    seed: NodeId,
+    initial_mass: f32,
+    query_relation: Option<RelationId>,
+    params: &PropagationParams,
+) -> (HashMap<NodeId, Vec<f32>>, HashMap<NodeId, HashMap<RelationId, f32>>) {
+    let d_max = params.max_depth;
+    let n = graph.num_nodes();
+    let mut per_depth: HashMap<NodeId, Vec<f32>> = HashMap::new();
+    let mut incoming: HashMap<NodeId, HashMap<RelationId, f32>> = HashMap::new();
+    if (seed as usize) >= n || initial_mass < params.min_intensity {
+        return (per_depth, incoming);
+    }
+    let mut denom_cache: HashMap<NodeId, f32> = HashMap::new();
+    per_depth.entry(seed).or_insert_with(|| vec![0.0; d_max + 1])[0] += initial_mass;
+
+    let mut frontier: HashMap<FrontierKey, f32> = HashMap::new();
+    frontier.insert((seed, query_relation), initial_mass);
+
+    for depth in 0..d_max {
+        if frontier.is_empty() {
+            break;
+        }
+        let mut next: HashMap<FrontierKey, f32> = HashMap::new();
+        for (&(u, r_in), &mass) in frontier.iter() {
+            if mass < params.min_intensity {
+                continue;
+            }
+            let props = graph.node_props()[u as usize];
+            let refl = props.reflection;
+            if refl <= 0.0 {
+                continue;
+            }
+            let rix = props.refraction_index;
+            let denom = *denom_cache.entry(u).or_insert_with(|| {
+                let mut s = 0.0f32;
+                for (_v, ep) in graph.neighbors(u) {
+                    s += (1.0 - ep.attenuation).max(0.0);
+                }
+                s
+            });
+            if denom <= 0.0 {
+                continue;
+            }
+            for (v, ep) in graph.neighbors(u) {
+                let base = (1.0 - ep.attenuation).max(0.0);
+                if base <= 0.0 {
+                    continue;
+                }
+                let p = base / denom;
+                let sim_term = match params.schedule.as_deref() {
+                    Some(s) if depth < s.len() => {
+                        if ep.relation == s[depth] { 1.0 } else { SCHEDULE_FLOOR }
+                    }
+                    _ => {
+                        let sim = match r_in {
+                            Some(a) => vocab.similarity(a, ep.relation),
+                            None => 1.0,
+                        };
+                        if rix == 1.0 { sim } else { sim.powf(rix) }
+                    }
+                };
+                let transmitted = mass * refl * p * sim_term;
+                if transmitted < params.min_intensity {
+                    continue;
+                }
+                per_depth.entry(v).or_insert_with(|| vec![0.0; d_max + 1])[depth + 1] += transmitted;
+                *incoming.entry(v).or_default().entry(ep.relation).or_insert(0.0) += transmitted;
+                *next.entry((v, Some(ep.relation))).or_insert(0.0) += transmitted;
+            }
+        }
+        frontier = next;
+    }
+    (per_depth, incoming)
+}
+
 pub fn propagate_layered(
     graph: &Graph,
     vocab: &RelationVocab,
@@ -172,76 +253,31 @@ pub fn propagate_layered(
     params: &PropagationParams,
 ) -> LayeredResult {
     let d_max = params.max_depth;
-    let n = graph.num_nodes();
-    let mut per_depth: HashMap<NodeId, Vec<f32>> = HashMap::new();
-    let mut incoming: HashMap<NodeId, HashMap<RelationId, f32>> = HashMap::new();
-    let mut denom_cache: HashMap<NodeId, f32> = HashMap::new();
 
-    // Linear in seed mass, so accumulate each single-seed walk into shared maps.
-    for &(seed, initial_mass) in seeds {
-        if (seed as usize) >= n || initial_mass < params.min_intensity {
-            continue;
-        }
-        per_depth.entry(seed).or_insert_with(|| vec![0.0; d_max + 1])[0] += initial_mass;
-
-        let mut frontier: HashMap<FrontierKey, f32> = HashMap::new();
-        frontier.insert((seed, query_relation), initial_mass);
-
-        for depth in 0..d_max {
-            if frontier.is_empty() {
-                break;
-            }
-            let mut next: HashMap<FrontierKey, f32> = HashMap::new();
-            for (&(u, r_in), &mass) in frontier.iter() {
-                if mass < params.min_intensity {
-                    continue;
-                }
-                let props = graph.node_props()[u as usize];
-                let refl = props.reflection;
-                if refl <= 0.0 {
-                    continue;
-                }
-                let rix = props.refraction_index;
-                let denom = *denom_cache.entry(u).or_insert_with(|| {
-                    let mut s = 0.0f32;
-                    for (_v, ep) in graph.neighbors(u) {
-                        s += (1.0 - ep.attenuation).max(0.0);
+    // Linear in seed mass (single-seed walks sum), so fan out over seeds and
+    // merge the partial maps — mirrors `propagate`'s parallel reduce.
+    let (per_depth, incoming) = seeds
+        .par_iter()
+        .map(|&(seed, mass)| propagate_single_layered(graph, vocab, seed, mass, query_relation, params))
+        .reduce(
+            || (HashMap::new(), HashMap::new()),
+            |mut acc, part| {
+                let (part_pd, part_in) = part;
+                for (node, prof) in part_pd {
+                    let e = acc.0.entry(node).or_insert_with(|| vec![0.0; d_max + 1]);
+                    for (d, x) in prof.into_iter().enumerate() {
+                        e[d] += x;
                     }
-                    s
-                });
-                if denom <= 0.0 {
-                    continue;
                 }
-                for (v, ep) in graph.neighbors(u) {
-                    let base = (1.0 - ep.attenuation).max(0.0);
-                    if base <= 0.0 {
-                        continue;
+                for (node, rels) in part_in {
+                    let e = acc.1.entry(node).or_default();
+                    for (r, m) in rels {
+                        *e.entry(r).or_insert(0.0) += m;
                     }
-                    let p = base / denom;
-                    let sim_term = match params.schedule.as_deref() {
-                        Some(s) if depth < s.len() => {
-                            if ep.relation == s[depth] { 1.0 } else { SCHEDULE_FLOOR }
-                        }
-                        _ => {
-                            let sim = match r_in {
-                                Some(a) => vocab.similarity(a, ep.relation),
-                                None => 1.0,
-                            };
-                            if rix == 1.0 { sim } else { sim.powf(rix) }
-                        }
-                    };
-                    let transmitted = mass * refl * p * sim_term;
-                    if transmitted < params.min_intensity {
-                        continue;
-                    }
-                    per_depth.entry(v).or_insert_with(|| vec![0.0; d_max + 1])[depth + 1] += transmitted;
-                    *incoming.entry(v).or_default().entry(ep.relation).or_insert(0.0) += transmitted;
-                    *next.entry((v, Some(ep.relation))).or_insert(0.0) += transmitted;
                 }
-            }
-            frontier = next;
-        }
-    }
+                acc
+            },
+        );
 
     let dominant_incoming = incoming
         .into_iter()
@@ -550,6 +586,70 @@ mod tests {
             let collapsed: f32 = prof.iter().zip(cs).map(|(x, w)| x * w).sum();
             let want = scalar.get(&v).copied().unwrap_or(0.0);
             assert!((collapsed - want).abs() < 1e-6, "node {v}: {collapsed} != {want}");
+        }
+    }
+
+    // Multi-seed layered accumulation must equal the trusted scalar propagate() path
+    // (independent implementation) collapsed with uniform weights, for every node.
+    #[test]
+    fn layered_multiseed_matches_scalar_collapse() {
+        // 6-node graph with two relations and branching, exercised from 3 seeds.
+        let e = |dst: NodeId, rel: RelationId| (dst, EdgeProps { attenuation: 0.1, relation: rel, is_portal: false });
+        let g = Graph::from_adjacency(
+            6,
+            vec![
+                vec![e(1, 0), e(2, 1)],
+                vec![e(3, 1), e(4, 0)],
+                vec![e(4, 0), e(5, 1)],
+                vec![e(5, 0)],
+                vec![e(5, 1)],
+                vec![],
+            ],
+            NodeProps::default(),
+        )
+        .unwrap();
+        let vocab = RelationVocab::uniform(2);
+        let seeds = [(0u32, 1.0f32), (1u32, 0.5f32), (2u32, 0.75f32)];
+        let params = PropagationParams { max_depth: 4, min_intensity: 1e-9, depth_weights: None, schedule: None };
+
+        let layered = propagate_layered(&g, &vocab, &seeds, Some(0), &params);
+        let scalar = propagate(&g, &vocab, &seeds, Some(0), &params); // uniform weights
+
+        for (&node, prof) in &layered.per_depth {
+            let summed: f32 = prof.iter().sum();
+            let s = *scalar.get(&node).unwrap_or(&0.0);
+            assert!((summed - s).abs() < 1e-6, "node {node}: layered sum {summed} vs scalar {s}");
+        }
+        // And no scalar node is missing from the layered result.
+        for (&node, &s) in &scalar {
+            if s > 1e-9 {
+                assert!(layered.per_depth.contains_key(&node), "scalar node {node} missing from layered");
+            }
+        }
+    }
+
+    #[test]
+    fn layered_multiseed_is_deterministic() {
+        let e = |dst: NodeId, rel: RelationId| (dst, EdgeProps { attenuation: 0.1, relation: rel, is_portal: false });
+        let g = Graph::from_adjacency(
+            5,
+            vec![vec![e(1, 0), e(2, 1)], vec![e(3, 0)], vec![e(3, 1), e(4, 0)], vec![e(4, 1)], vec![]],
+            NodeProps::default(),
+        )
+        .unwrap();
+        let vocab = RelationVocab::uniform(2);
+        let seeds = [(0u32, 1.0f32), (2u32, 1.0f32)];
+        let params = PropagationParams { max_depth: 4, min_intensity: 1e-9, depth_weights: None, schedule: None };
+
+        let a = propagate_layered(&g, &vocab, &seeds, None, &params);
+        let b = propagate_layered(&g, &vocab, &seeds, None, &params);
+        assert_eq!(a.dominant_incoming, b.dominant_incoming);
+        assert_eq!(a.per_depth.len(), b.per_depth.len());
+        for (node, pa) in &a.per_depth {
+            let pb = &b.per_depth[node];
+            for (x, y) in pa.iter().zip(pb.iter()) {
+                assert!((x - y).abs() < 1e-6, "node {node}: {x} vs {y}");
+            }
         }
     }
 }
