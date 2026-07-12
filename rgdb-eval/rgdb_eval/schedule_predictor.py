@@ -44,3 +44,13 @@ class SchedulePredictor:
     def predict_schedule(self, question: str) -> list[int]:
         seq = qtype_to_relation_sequence(self.predict_qtype(question))
         return [self.relation_to_id[r] for r in seq if r in self.relation_to_id]
+
+    def predict_qtypes(self, questions: list[str]) -> list[str]:
+        return list(self.model.predict([_mask(q) for q in questions]))
+
+    def predict_schedules(self, questions: list[str]) -> list[list[int]]:
+        out: list[list[int]] = []
+        for qt in self.predict_qtypes(questions):
+            seq = qtype_to_relation_sequence(qt)
+            out.append([self.relation_to_id[r] for r in seq if r in self.relation_to_id])
+        return out
