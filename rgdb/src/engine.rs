@@ -159,25 +159,36 @@ impl RgdbEngine {
         engine_cfg: EngineConfig,
     ) -> Result<Self, TransitionError> {
         let store = TransitionStore::load(path)?;
+        // Only enforce coverage when the graph actually uses relations. An edgeless
+        // graph vacuously satisfies any vocabulary, including an empty one.
         if let Some(graph_max) = graph.edge_props().iter().map(|e| e.relation as usize).max() {
             if store.len() <= graph_max {
                 return Err(TransitionError::RelationCoverage { store_len: store.len(), graph_max });
             }
         }
         let vocab = store.derive_vocab();
+        let dp_learning = engine_cfg.depth_profile_learning;
         let engine = Self::assemble(graph, store, vocab, engine_cfg);
         let n_relations = engine.vocab().names().len();
 
-        let dp_path = format!("{path}.depthprofile");
-        if std::path::Path::new(&dp_path).exists() {
-            let dp = DepthProfileStore::load(&dp_path)?;
-            if dp.max_depth() != 4 {
-                return Err(TransitionError::Corrupt(format!(
-                    "depth-profile sidecar max_depth={} but engine uses 4",
-                    dp.max_depth()
-                )));
+        // The depth-profile sidecar is restored only when learning is enabled. Unlike
+        // the reranker (whose application is gated at query time by reranker_enabled),
+        // hop_hint always resolves through depth_profile.weights_for(k), so installing a
+        // TRAINED profile under a disabled learner would silently change hop_hint
+        // results. With learning off we keep the cold store, so hop_hint resolves to a
+        // stable terminal(k) — identical to behavior before persistence existed.
+        if dp_learning {
+            let dp_path = format!("{path}.depthprofile");
+            if std::path::Path::new(&dp_path).exists() {
+                let dp = DepthProfileStore::load(&dp_path)?;
+                if dp.max_depth() != 4 {
+                    return Err(TransitionError::Corrupt(format!(
+                        "depth-profile sidecar max_depth={} but engine uses 4",
+                        dp.max_depth()
+                    )));
+                }
+                *engine.depth_profile.lock().unwrap() = dp;
             }
-            *engine.depth_profile.lock().unwrap() = dp;
         }
 
         let rr_path = format!("{path}.reranker");
@@ -815,6 +826,58 @@ mod tests {
             (1..=4).map(|k| e2.depth_profile.lock().unwrap().weights_for(k).as_slice().to_vec()).collect();
         assert_eq!(w_after, w_before, "depth-profile weights must survive save/load");
         assert_eq!(e2.reranker.lock().unwrap().snapshot(), rr_before, "reranker weights must survive save/load");
+
+        let _ = std::fs::remove_file(path);
+        let _ = std::fs::remove_file(format!("{path}.depthprofile"));
+        let _ = std::fs::remove_file(format!("{path}.reranker"));
+    }
+
+    #[test]
+    fn load_with_learning_off_keeps_a_cold_depth_profile() {
+        let ea = (1u32, EdgeProps { attenuation: 0.0, relation: 0, is_portal: false });
+        let eb = (2u32, EdgeProps { attenuation: 0.0, relation: 1, is_portal: false });
+        let g = Graph::from_adjacency(3, vec![vec![ea], vec![eb], vec![]], NodeProps::default()).unwrap();
+        let prior = RelationVocab::with_names_uniform(vec!["A".into(), "B".into()]);
+        let trained_cfg = EngineConfig { depth_profile_learning: true, ..EngineConfig::default() };
+        let e = RgdbEngine::with_engine_config(
+            g, prior, TransitionConfig { rebuild_every_n: 0, ..TransitionConfig::default() }, trained_cfg,
+        );
+        let p = PropagationParams { max_depth: 4, min_intensity: 0.0, depth_weights: None, schedule: None };
+        // Feed back node 1 (a depth-1 answer), not node 2 (the depth-2/terminal(2) answer):
+        // rewarding the terminal-favored node only ever reinforces the depth-2 mass that's
+        // already the unique max, so weights_for(2) would stay bit-identical to cold and the
+        // precondition below could never be discriminating. Node 1 is the same off-terminal
+        // target already proven (in `query_with_hop_hint_uses_learned_soft_weights_after_feedback`)
+        // to move weights_for(2) away from cold.
+        for _ in 0..20 {
+            let r = e.query(&[(0, 1.0)], Some(0), Some(2), &p);
+            e.record_feedback(r.query_id, 1, 1.0).unwrap();
+        }
+
+        // Precondition: 20 feedback events actually moved the depth profile off terminal(k),
+        // otherwise the assertion below could not tell trained from cold.
+        let cold = DepthProfileStore::new(4, DepthProfileConfig::default());
+        assert_ne!(
+            e.depth_profile.lock().unwrap().weights_for(2).as_slice(),
+            cold.weights_for(2).as_slice(),
+            "precondition: training must move weights_for(2)"
+        );
+
+        let path = "test_engine_dp_learning_off.transitions";
+        e.save(path).unwrap();
+
+        // 2-arg load => EngineConfig::default() => depth_profile_learning = false.
+        let ea2 = (1u32, EdgeProps { attenuation: 0.0, relation: 0, is_portal: false });
+        let eb2 = (2u32, EdgeProps { attenuation: 0.0, relation: 1, is_portal: false });
+        let g2 = Graph::from_adjacency(3, vec![vec![ea2], vec![eb2], vec![]], NodeProps::default()).unwrap();
+        let loaded = RgdbEngine::load(g2, path).unwrap();
+
+        // With learning off, the trained sidecar must NOT be applied: the store stays cold.
+        assert_eq!(
+            loaded.depth_profile.lock().unwrap().weights_for(2).as_slice(),
+            cold.weights_for(2).as_slice(),
+            "learning off: depth profile must stay cold (terminal(k)), not the trained sidecar"
+        );
 
         let _ = std::fs::remove_file(path);
         let _ = std::fs::remove_file(format!("{path}.depthprofile"));
