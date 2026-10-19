@@ -1,0 +1,241 @@
+{
+ "neo4j": "5.26.32",
+ "gds": "2.13.14",
+ "cpu": 32,
+ "metaqa": {
+  "graph": {
+   "nodes": 43234,
+   "edges": 269482,
+   "relations": 18
+  },
+  "rgdb_build": {
+   "build_s": 0.11,
+   "graph_rss_mib": 3.5
+  },
+  "neo4j_build": {
+   "load_s": 4.4,
+   "gds_project_s": 0.06,
+   "gds_projection_mem": "6831 KiB",
+   "nodes": 43234,
+   "rels": 269482,
+   "load_peak_mem_mib": 5354,
+   "idle_mem_mib_after_load": 5351,
+   "idle_mem_mib_empty": 5326,
+   "heap_used_mib": 493,
+   "disk": {
+    "store_mib": 3.5,
+    "tx_logs_mib": 257.0
+   }
+  },
+  "quality": {
+   "rgdb-schedule": {
+    "1-hop": {
+     "mrr": 0.999,
+     "hits@1": 0.999,
+     "hits@5": 0.999,
+     "hits@10": 0.999,
+     "hits@20": 0.999
+    },
+    "2-hop": {
+     "mrr": 0.996,
+     "hits@1": 0.994,
+     "hits@5": 0.998,
+     "hits@10": 0.998,
+     "hits@20": 0.999
+    },
+    "3-hop": {
+     "mrr": 0.868,
+     "hits@1": 0.775,
+     "hits@5": 0.979,
+     "hits@10": 0.988,
+     "hits@20": 0.99
+    }
+   },
+   "neo4j-cypher-chain": {
+    "1-hop": {
+     "mrr": 0.999,
+     "hits@1": 0.999,
+     "hits@5": 0.999,
+     "hits@10": 0.999,
+     "hits@20": 0.999
+    },
+    "2-hop": {
+     "mrr": 0.995,
+     "hits@1": 0.995,
+     "hits@5": 0.995,
+     "hits@10": 0.995,
+     "hits@20": 0.995
+    },
+    "3-hop": {
+     "mrr": 0.903,
+     "hits@1": 0.826,
+     "hits@5": 0.999,
+     "hits@10": 1.0,
+     "hits@20": 1.0
+    }
+   },
+   "neo4j-gds-ppr": {
+    "1-hop": {
+     "mrr": 0.957,
+     "hits@1": 0.931,
+     "hits@5": 0.992,
+     "hits@10": 0.995,
+     "hits@20": 0.997
+    },
+    "2-hop": {
+     "mrr": 0.22,
+     "hits@1": 0.01,
+     "hits@5": 0.492,
+     "hits@10": 0.776,
+     "hits@20": 0.935
+    },
+    "3-hop": {
+     "mrr": 0.281,
+     "hits@1": 0.172,
+     "hits@5": 0.404,
+     "hits@10": 0.496,
+     "hits@20": 0.611
+    }
+   }
+  },
+  "latency": {
+   "rgdb-schedule": {
+    "1": {
+     "p50_ms": 0.3,
+     "p95_ms": 1.08,
+     "qps": 2434.2
+    },
+    "8": {
+     "p50_ms": 0.31,
+     "p95_ms": 6.98,
+     "qps": 2468.5
+    },
+    "32": {
+     "p50_ms": 0.3,
+     "p95_ms": 5.81,
+     "qps": 1918.7
+    }
+   },
+   "neo4j-cypher-chain": {
+    "1": {
+     "p50_ms": 1.5,
+     "p95_ms": 2.58,
+     "qps": 534.4
+    },
+    "8": {
+     "p50_ms": 4.46,
+     "p95_ms": 17.21,
+     "qps": 1190.8,
+     "neo4j_peak_mem_mib": 5371
+    },
+    "32": {
+     "p50_ms": 16.99,
+     "p95_ms": 69.65,
+     "qps": 1227.0,
+     "neo4j_peak_mem_mib": 5374
+    }
+   },
+   "neo4j-gds-ppr": {
+    "1": {
+     "p50_ms": 81.68,
+     "p95_ms": 91.43,
+     "qps": 12.1
+    },
+    "8": {
+     "p50_ms": 271.65,
+     "p95_ms": 291.35,
+     "qps": 29.3,
+     "neo4j_peak_mem_mib": 5528
+    },
+    "32": {
+     "p50_ms": 1034.62,
+     "p95_ms": 1123.22,
+     "qps": 30.8,
+     "neo4j_peak_mem_mib": 5536
+    }
+   }
+  }
+ },
+ "synthetic_1m": {
+  "graph": {
+   "nodes": 1000000,
+   "edges": 8000000,
+   "relations": 16
+  },
+  "rgdb_build": {
+   "build_s": 2.66,
+   "graph_rss_mib": 97.2
+  },
+  "neo4j_build": {
+   "load_s": 140.0,
+   "gds_project_s": 0.5,
+   "gds_projection_mem": "49 MiB",
+   "nodes": 1000000,
+   "rels": 8000000,
+   "load_peak_mem_mib": 5912,
+   "idle_mem_mib_after_load": 5912,
+   "heap_used_mib": 1908,
+   "disk": {
+    "store_mib": 422.2,
+    "tx_logs_mib": 3424.3
+   }
+  },
+  "latency": {
+   "rgdb-schedule": {
+    "1": {
+     "p50_ms": 0.05,
+     "p95_ms": 0.27,
+     "qps": 10088.1
+    },
+    "8": {
+     "p50_ms": 0.05,
+     "p95_ms": 0.26,
+     "qps": 10139.3
+    },
+    "32": {
+     "p50_ms": 0.05,
+     "p95_ms": 0.27,
+     "qps": 8592.1
+    }
+   },
+   "neo4j-cypher-chain": {
+    "1": {
+     "p50_ms": 16.93,
+     "p95_ms": 26.32,
+     "qps": 71.0
+    },
+    "8": {
+     "p50_ms": 3.49,
+     "p95_ms": 5.67,
+     "qps": 2111.9
+    },
+    "32": {
+     "p50_ms": 11.59,
+     "p95_ms": 21.59,
+     "qps": 1940.1
+    }
+   },
+   "neo4j-gds-ppr": {
+    "1": {
+     "p50_ms": 343.93,
+     "p95_ms": 387.93,
+     "qps": 2.8
+    },
+    "8": {
+     "p50_ms": 717.33,
+     "p95_ms": 754.17,
+     "qps": 11.2
+    },
+    "32": {
+     "p50_ms": 2654.32,
+     "p95_ms": 2833.99,
+     "qps": 11.6
+    }
+   }
+  }
+ },
+ "disk_at_end": {
+  "store_mib": 422.2,
+  "tx_logs_mib": 3424.3
+ }
+}
