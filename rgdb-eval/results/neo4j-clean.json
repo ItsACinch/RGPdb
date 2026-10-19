@@ -1,0 +1,36 @@
+{
+ "metaqa": {
+  "empty_idle": {
+   "current_mib": 1283,
+   "anon_mib": 948,
+   "file_cache_mib": 312
+  },
+  "loaded_idle": {
+   "current_mib": 1157,
+   "anon_mib": 988,
+   "file_cache_mib": 152,
+   "heap_used_mib": 200
+  },
+  "disk": {
+   "store_mib": 14.1,
+   "tx_logs_mib": 257.0
+  }
+ },
+ "synthetic": {
+  "empty_idle": {
+   "current_mib": 1290,
+   "anon_mib": 956,
+   "file_cache_mib": 312
+  },
+  "loaded_idle": {
+   "current_mib": 1605,
+   "anon_mib": 1435,
+   "file_cache_mib": 152,
+   "heap_used_mib": 337
+  },
+  "disk": {
+   "store_mib": 436.1,
+   "tx_logs_mib": 2113.2
+  }
+ }
+}

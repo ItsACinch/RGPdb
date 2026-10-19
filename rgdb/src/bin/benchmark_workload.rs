@@ -4,7 +4,9 @@
 //! then top-25 excluding the seed. Reports p50/p95 latency and queries/s per rayon pool size, and
 //! MRR for workloads with answers (must match the Python run).
 //!
-//! cargo run --release --bin benchmark_workload -- <workload dir> [--reps N] [--threads 1,8,32]
+//! cargo run --release --bin benchmark_workload -- <workload dir> [--reps N] [--threads 1,8,32] [--hold-ms N]
+//! `--hold-ms` idles that long after the build and prints `PHASE ...` markers, so an outside monitor
+//! (rgdb-eval/scripts/experiment_resources.py) can attribute memory and CPU to load / idle / each run.
 
 use std::fs;
 use std::time::Instant;
@@ -35,6 +37,8 @@ fn main() {
     let dir = args.get(1).expect("usage: benchmark_workload <dir> [--reps N] [--threads 1,8,32]");
     let reps: usize = arg(&args, "--reps").map(|s| s.parse().unwrap()).unwrap_or(10);
     let threads: Vec<usize> = arg(&args, "--threads").map(|s| ids(&s)).unwrap_or(vec![1, 2, 4, 8, 16, 32]);
+    let hold_ms: u64 = arg(&args, "--hold-ms").map(|s| s.parse().unwrap()).unwrap_or(0);
+    println!("PHASE start");
 
     let meta = fs::read_to_string(format!("{dir}/meta.txt")).unwrap();
     let m: Vec<usize> = meta.split_whitespace().map(|x| x.parse().unwrap()).collect();
@@ -57,6 +61,9 @@ fn main() {
         let f: Vec<&str> = l.split_whitespace().collect();
         Query { topic: f[0].parse().unwrap(), hop: f[1].parse().unwrap(), schedule: ids(f[2]), answers: ids(f[3]) }
     }).collect();
+    println!("PHASE loaded");
+    std::thread::sleep(std::time::Duration::from_millis(hold_ms));
+    println!("PHASE idle-end");
     println!("{dir}: {n} nodes, {n_edges} edges, {n_rel} relations, build {build_ms:.0} ms, {} queries x {reps}",
              queries.len());
 
@@ -88,6 +95,7 @@ fn main() {
     let work: Vec<&Query> = (0..reps).flat_map(|_| queries.iter()).collect();
     for &t in &threads {
         let pool = rayon::ThreadPoolBuilder::new().num_threads(t).build().unwrap();
+        println!("PHASE run-{t}-start");
         let start = Instant::now();
         let mut lat: Vec<f64> = pool.install(|| work.par_iter().map(|q| {
             let s = Instant::now();
@@ -95,6 +103,7 @@ fn main() {
             s.elapsed().as_secs_f64() * 1e6
         }).collect());
         let wall = start.elapsed().as_secs_f64();
+        println!("PHASE run-{t}-end {}", work.len());
         lat.sort_by(|a, b| a.partial_cmp(b).unwrap());
         let p = |x: f64| lat[((lat.len() - 1) as f64 * x) as usize];
         println!("threads {t:>2}: {:>9.0} q/s  p50 {:>7.1} us  p95 {:>7.1} us",

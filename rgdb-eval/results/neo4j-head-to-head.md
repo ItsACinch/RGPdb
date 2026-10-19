@@ -98,3 +98,33 @@ Output: `results/rgdb-native.txt`.
 
 Against Neo4j Cypher on the same chains (MetaQA, 8 / 32 clients: 1,191 / 1,227 q/s), native RGDB serves about
 266 / 620 times the throughput. Neo4j's figures include the localhost Bolt round trip; RGDB's are in-process.
+
+## Memory, CPU and disk (2026-10-18, `scripts/experiment_resources.py`, `scripts/experiment_neo4j_clean_disk.py`)
+
+- **RGDB:** native replay process, sampled with psutil.
+- **Neo4j:** container cgroup (`cpu.stat`, `memory.current`, `memory.stat`) plus JVM heap in use.
+- **Disk and default-settings memory:** fresh containers, clean restart.
+- Raw data: `resources.json`, `neo4j-clean.json`.
+
+| | RGDB native | Neo4j 5 + GDS |
+|---|---|---|
+| Idle memory, empty | 4 MiB process | 893 MiB (default settings, no plugins) |
+| Idle memory, MetaQA loaded | 13 MiB | 1.2 GiB (default settings + GDS; 200 MiB heap in use) |
+| Idle memory, 1M nodes loaded | 203 MiB (graph about 110 MiB; rest is the raw edge buffer) | 1.6 GiB (default settings + GDS; 337 MiB heap in use) |
+| Peak memory under load, 1M nodes | 274 MiB | 6.6 GiB (with 4 GiB heap configured) |
+| Load, MetaQA | 0.01 s, about 0 CPU-s | 7.5 s, 29 CPU-s |
+| Load, 1M nodes | 0.21 s, 0.2 CPU-s | 171 s, 330 CPU-s (LOAD CSV) |
+| CPU per query, chain query, MetaQA | 30–36 µs | 1,450–3,030 µs (Cypher) |
+| CPU per query, chain query, 1M nodes | 6–7 µs | 1,500–1,970 µs (Cypher) |
+| CPU per query, PageRank | | 0.33–0.38 s (MetaQA), 1.5–2.1 s (1M) |
+| Cores busy, 32 clients | 27 (742k q/s MetaQA, 3.8M q/s 1M) | Cypher 1.6–3.3 (client-limited), PageRank 11–25 |
+| Disk, MetaQA | none (3 MiB edge file if kept) | 14 MiB store + 257 MiB transaction logs |
+| Disk, 1M nodes | none (92 MiB edge file if kept) | 436 MiB store + 2.1 GiB transaction logs |
+
+- **The Python Neo4j client was the throughput limit for Cypher.** The server stayed 1.6–4 cores busy, so compare
+  CPU per query, not q/s. At its measured CPU per query, a fully loaded 32-core Neo4j would serve about
+  10,000–20,000 Cypher queries/s, against 760,000 for native RGDB on MetaQA.
+- **The Neo4j sampler is counted on Neo4j's side.** It reads cgroup files by `docker exec`, which runs inside the
+  container, so its small CPU cost lands on Neo4j.
+- **Earlier disk figures were inflated.** Neo4j does not shrink its store after a delete, so measurements in a
+  reused container overstated it. Only the fresh-container figures above count.
