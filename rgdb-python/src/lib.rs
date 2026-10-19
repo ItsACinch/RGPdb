@@ -84,6 +84,7 @@ fn to_depth_weights(
 #[pyfunction]
 #[pyo3(signature = (graph, vocab, seeds, query_relation=None, max_depth=4, min_intensity=1e-3, depth_weights=None, schedule=None))]
 fn propagate(
+    py: Python<'_>,
     graph: &PyGraph,
     vocab: &PyVocab,
     seeds: Vec<(u32, f32)>,
@@ -99,13 +100,15 @@ fn propagate(
         depth_weights: to_depth_weights(depth_weights, max_depth)?,
         schedule,
     };
-    let totals = rust_propagate(&graph.inner, &vocab.inner, &seeds, query_relation, &params);
+    // Release the GIL: the walk is pure Rust over shared read-only data, so Python threads run queries in parallel.
+    let totals = py.allow_threads(|| rust_propagate(&graph.inner, &vocab.inner, &seeds, query_relation, &params));
     Ok(totals.into_iter().collect())
 }
 
 #[pyfunction]
 #[pyo3(signature = (graph, vocab, seeds, query_relation=None, max_depth=4, min_intensity=1e-3, schedule=None))]
 fn propagate_layered(
+    py: Python<'_>,
     graph: &PyGraph,
     vocab: &PyVocab,
     seeds: Vec<(u32, f32)>,
@@ -115,7 +118,7 @@ fn propagate_layered(
     schedule: Option<Vec<u16>>,
 ) -> (Vec<(u32, Vec<f32>)>, Vec<(u32, u16)>) {
     let params = PropagationParams { max_depth, min_intensity, depth_weights: None, schedule };
-    let r = rust_propagate_layered(&graph.inner, &vocab.inner, &seeds, query_relation, &params);
+    let r = py.allow_threads(|| rust_propagate_layered(&graph.inner, &vocab.inner, &seeds, query_relation, &params));
     let per_depth = r.per_depth.into_iter().collect();
     let dominant = r.dominant_incoming.into_iter().collect();
     (per_depth, dominant)
@@ -149,6 +152,7 @@ impl PyEngine {
     #[pyo3(signature = (seeds, query_relation=None, max_depth=4, min_intensity=1e-3, depth_weights=None, hop_hint=None, schedule=None))]
     fn query(
         &self,
+        py: Python<'_>,
         seeds: Vec<(u32, f32)>,
         query_relation: Option<u16>,
         max_depth: usize,
@@ -163,7 +167,7 @@ impl PyEngine {
             depth_weights: to_depth_weights(depth_weights, max_depth)?,
             schedule,
         };
-        let r = self.inner.query(&seeds, query_relation, hop_hint, &params);
+        let r = py.allow_threads(|| self.inner.query(&seeds, query_relation, hop_hint, &params));
         Ok((r.ranked, r.query_id))
     }
 

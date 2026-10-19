@@ -1,0 +1,15 @@
+D:/neo4j-bench/workload/metaqa: 43234 nodes, 269482 edges, 18 relations, build 9 ms, 3000 queries x 10
+MRR (all hops) 0.9544
+threads  1:     43941 q/s  p50    18.0 us  p95    59.5 us
+threads  2:     90911 q/s  p50    17.6 us  p95    56.7 us
+threads  4:    175828 q/s  p50    17.8 us  p95    58.4 us
+threads  8:    316932 q/s  p50    19.4 us  p95    65.5 us
+threads 16:    491535 q/s  p50    25.3 us  p95    82.9 us
+threads 32:    760150 q/s  p50    29.9 us  p95   100.6 us
+D:/neo4j-bench/workload/synthetic: 1000000 nodes, 8000000 edges, 16 relations, build 159 ms, 200 queries x 50
+threads  1:    184880 q/s  p50     3.5 us  p95    14.1 us
+threads  2:    438348 q/s  p50     3.1 us  p95    12.2 us
+threads  4:    848507 q/s  p50     3.1 us  p95    12.3 us
+threads  8:   1411373 q/s  p50     3.5 us  p95    14.2 us
+threads 16:   2259989 q/s  p50     4.0 us  p95    18.5 us
+threads 32:   2857306 q/s  p50     4.5 us  p95    20.2 us

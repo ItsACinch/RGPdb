@@ -73,3 +73,28 @@ Random seed and random 2-relation chain. Each engine runs the same 200 queries; 
   - the 1-client synthetic Cypher run was first, with a cold page cache (17 ms p50 vs 3.5 ms at 8 clients);
   - random chains on the synthetic graph reach few nodes, so those latencies are light queries for both engines;
   - MetaQA questions are templated, so the predictor is near-perfect here.
+
+## Correction and native frontend (2026-10-18, later)
+
+**Correction.** The RGDB numbers above came from a stale July 11 build of `_rgdb_core`, the one installed in the
+rgp `.venv` from the main checkout. Today's source builds an engine that answers the same queries about 10 times
+faster with identical answers: MetaQA MRR 0.9544 for both. The quality tables above are unaffected. Every RGDB
+speed figure below uses the current build.
+
+**The binding now releases the GIL** (`py.allow_threads` in `propagate`, `propagate_layered` and `Engine.query`).
+From Python, throughput still plateaus near 20k queries per second. The engine call now takes 7–30 µs, so the
+interpreter's own per-query work dominates (`scripts/bench_rgdb_threads.py`, `results/rgdb-threads.json`; labels
+`gil-held` = July build, `new-build-gil-held`, `gil-released`).
+
+**Native.** `rgdb/src/bin/benchmark_workload.rs` replays the identical exported workload (same graph, relation
+matrix, seeds and predicted chains) on a rayon pool. MetaQA MRR 0.9544, the same as from Python.
+Output: `results/rgdb-native.txt`.
+
+| threads | MetaQA q/s | p50 / p95 µs | 1M-node q/s | p50 / p95 µs |
+|---:|---:|---|---:|---|
+| 1 | 43,941 | 18.0 / 59.5 | 184,880 | 3.5 / 14.1 |
+| 8 | 316,932 | 19.4 / 65.5 | 1,411,373 | 3.5 / 14.2 |
+| 32 | 760,150 | 29.9 / 100.6 | 2,857,306 | 4.5 / 20.2 |
+
+Against Neo4j Cypher on the same chains (MetaQA, 8 / 32 clients: 1,191 / 1,227 q/s), native RGDB serves about
+266 / 620 times the throughput. Neo4j's figures include the localhost Bolt round trip; RGDB's are in-process.
