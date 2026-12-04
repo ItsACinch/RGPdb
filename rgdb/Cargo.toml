@@ -1,7 +1,8 @@
 [package]
 name = "rgdb"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
+default-run = "rgdb"
 
 [lib]
 name = "rgdb"
@@ -26,10 +27,6 @@ name = "test_cuda_resources"
 path = "src/bin/test_cuda_resources.rs"
 required-features = ["cuda"]
 
-[[bin]]
-name = "benchmark_directional"
-path = "src/bin/benchmark_directional.rs"
-
 [features]
 default = []
 cuda = ["dep:cudarc"]
@@ -49,18 +46,23 @@ thiserror = "1.0"
 # Vector similarity
 ndarray = "0.16"
 
+# Parallelism
+rayon = "1.10"
+
+# Engine: live vocab swap + bounded query cache
+arc-swap = "1.7"
+lru = "0.12"
+
 # LLM support (optional)
 llm-chain = { version = "0.4", optional = true }
 
 # CUDA support (optional)
 cudarc = { version = "0.18", features = ["driver", "nvrtc", "cuda-version-from-build-system"], optional = true }
 
-# Lazy static for global property map
-lazy_static = "1.4"
 
 [dev-dependencies]
 criterion = "0.5"
 
 [[bench]]
-name = "directional_luminance"
+name = "propagation"
 harness = false

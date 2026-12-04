@@ -18,6 +18,7 @@ Cargo.lock
 *.dylib
 *.dll
 *.exe
+*.pyd
 
 # Debug files
 *.dSYM/
@@ -44,3 +45,22 @@ database_updated.rgdb
 # Documentation
 target/doc/
 **/__pycache__/**
+# Python virtual environment for rgdb-eval (Python 3.12, PyO3 0.23 compatible)
+.venv/
+
+# Python editable-install metadata
+*.egg-info/
+
+# MetaQA dataset (fetched separately, not committed)
+rgdb-eval/data/MetaQA/
+
+# Raw MetaQA download (large; includes multi-GB audio npz)
+.metaqa/
+
+# Freebase-grounded KGQA datasets (large; no KG graph shipped, deferred — see
+# docs/superpowers/specs/2026-07-12-nontemplated-eval-design.md)
+.cwq/
+.webqsp/
+
+# Claude Code worktrees
+.claude/worktrees/
