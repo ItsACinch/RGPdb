@@ -1,0 +1,98 @@
+//! Calls the exported functions exactly as a C caller would, and checks results match the Rust API.
+use std::ffi::{CStr, CString};
+
+use rgdb::*;
+use rgdb_core::engine::{EngineConfig, RgdbEngine};
+use rgdb_core::graph::{EdgeProps, Graph, NodeProps};
+use rgdb_core::propagation::PropagationParams;
+use rgdb_core::relation::RelationVocab;
+use rgdb_core::transitions::TransitionConfig;
+
+const CFG: RgdbTransitionConfig = RgdbTransitionConfig { prior_strength: 10.0, floor: 0.05, decay: 1.0, rebuild_every_n: 64 };
+
+// 0 -a-> 1 -a-> 2, 0 -b-> 3, plus inverses (relations 1 and 3)
+fn edges() -> Vec<RgdbEdge> {
+    let e = |src, dst, relation, attenuation| RgdbEdge { src, dst, attenuation, relation, is_portal: 0 };
+    vec![e(0, 1, 0, 0.0), e(1, 0, 1, 0.2), e(1, 2, 0, 0.0), e(2, 1, 1, 0.0), e(0, 3, 2, 0.1), e(3, 0, 3, 0.0)]
+}
+
+fn sim(k: usize) -> Vec<f32> {
+    (0..k * k).map(|i| if i % (k + 1) == 0 { 1.0 } else { 0.3 }).collect()
+}
+
+fn new_engine(n_nodes: u32, edges: &[RgdbEdge], names: &[&str]) -> *mut RgdbHandle {
+    let c: Vec<CString> = names.iter().map(|n| CString::new(*n).unwrap()).collect();
+    let p: Vec<*const std::ffi::c_char> = c.iter().map(|s| s.as_ptr()).collect();
+    let s = sim(names.len());
+    unsafe { rgdb_engine_new(n_nodes, edges.as_ptr(), edges.len(), p.as_ptr(), p.len(), s.as_ptr(), &CFG) }
+}
+
+fn last_error() -> String {
+    unsafe { CStr::from_ptr(rgdb_last_error()) }.to_string_lossy().into_owned()
+}
+
+fn query(h: *const RgdbHandle, seed: u32, w: &[f32]) -> Result<Vec<RgdbScored>, String> {
+    let seeds = [RgdbScored { node: seed, score: 1.0 }];
+    let p = RgdbQueryParams { max_depth: 3, min_intensity: 1e-3, depth_weights: w.as_ptr(), n_depth_weights: w.len() };
+    let (mut out, mut len) = (std::ptr::null_mut(), 0usize);
+    if unsafe { rgdb_engine_query(h, seeds.as_ptr(), 1, &p, &mut out, &mut len) } != 0 {
+        return Err(last_error());
+    }
+    let v = unsafe { std::slice::from_raw_parts(out, len) }.to_vec();
+    unsafe { rgdb_scored_free(out, len) };
+    Ok(v)
+}
+
+const NAMES: [&str; 4] = ["a", "a^-1", "b", "b^-1"];
+const W: [f32; 4] = [0.25, 1.0, 1.0, 1.0];
+
+#[test]
+fn abi_version() {
+    assert_eq!(rgdb_abi_version(), 1);
+}
+
+#[test]
+fn query_matches_rust_api() {
+    let es = edges();
+    let h = new_engine(4, &es, &NAMES);
+    assert!(!h.is_null(), "{}", last_error());
+    let got = query(h, 0, &W).unwrap();
+
+    let mut adj = vec![Vec::new(); 4];
+    for e in &es {
+        adj[e.src as usize].push((e.dst, EdgeProps { attenuation: e.attenuation, relation: e.relation, is_portal: false }));
+    }
+    let g = Graph::from_adjacency(4, adj, NodeProps::default()).unwrap();
+    let vocab = RelationVocab::new(NAMES.iter().map(|s| s.to_string()).collect(), sim(4)).unwrap();
+    let tcfg = TransitionConfig { prior_strength: 10.0, floor: 0.05, decay: 1.0, rebuild_every_n: 64 };
+    let eng = RgdbEngine::with_engine_config(g, vocab, tcfg, EngineConfig::default());
+    let params = PropagationParams {
+        max_depth: 3,
+        min_intensity: 1e-3,
+        depth_weights: Some(rgdb_core::depth_weights::DepthWeights::from_vec(W.to_vec(), 3).unwrap()),
+        schedule: None,
+    };
+    let want: Vec<RgdbScored> =
+        eng.query(&[(0, 1.0)], None, None, &params).ranked.into_iter().map(|(node, score)| RgdbScored { node, score }).collect();
+    assert_eq!(got, want);
+    assert!(got.iter().any(|s| s.node == 2) && got.iter().any(|s| s.node == 3), "{got:?}");
+    assert!(unsafe { rgdb_engine_heap_bytes(h) } > 0);
+    unsafe { rgdb_engine_free(h) };
+}
+
+#[test]
+fn errors_are_reported_not_panicked() {
+    let mut es = edges();
+    es[0].dst = 9;
+    assert!(new_engine(4, &es, &NAMES).is_null());
+    assert!(last_error().contains("out of range"), "{}", last_error());
+
+    let h = new_engine(4, &edges(), &NAMES);
+    assert!(query(h, 7, &W).unwrap_err().contains("seed node 7"));
+    assert!(query(h, 0, &[1.0, 1.0]).unwrap_err().contains("depth_weights"));
+    assert!(query(h, 0, &[]).is_ok(), "uniform weights when none given");
+    let p = RgdbQueryParams { max_depth: 3, min_intensity: 1e-3, depth_weights: std::ptr::null(), n_depth_weights: 0 };
+    assert_ne!(unsafe { rgdb_engine_query(h, std::ptr::null(), 0, &p, std::ptr::null_mut(), std::ptr::null_mut()) }, 0);
+    unsafe { rgdb_engine_free(h) };
+    unsafe { rgdb_engine_free(std::ptr::null_mut()) };
+}

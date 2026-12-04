@@ -1,0 +1,12 @@
+[package]
+name = "rgdb-capi"
+version = "0.1.0"
+edition = "2021"
+description = "Stable C ABI over the RGDB engine: build a graph, query it. Ships as a shared library plus include/rgdb.h."
+
+[lib]
+name = "rgdb"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+rgdb_core = { package = "rgdb", path = "../rgdb" }
