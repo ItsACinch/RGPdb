@@ -1,0 +1,71 @@
+/* rgdb.h: stable C ABI over the RGDB engine (build a relation graph, propagate from seeds).
+ *
+ * Errors: a function that fails returns NULL or a non-zero status; rgdb_last_error() then holds a
+ * NUL-terminated message, valid until the next rgdb call on the same thread.
+ * Threads: an engine handle may be moved to and shared across threads.
+ * Compatibility: check rgdb_abi_version() == RGDB_ABI_VERSION before any other call.
+ */
+#ifndef RGDB_H
+#define RGDB_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define RGDB_ABI_VERSION 1u
+
+typedef struct RgdbHandle RgdbHandle;
+
+/* One directed edge. Each node's out-edges keep the order they are given in. */
+typedef struct {
+    uint32_t src;
+    uint32_t dst;
+    float attenuation;  /* fraction of mass lost along the edge, in [0,1] */
+    uint16_t relation;  /* index into relation_names */
+    uint8_t is_portal;  /* 0 or 1 */
+} RgdbEdge;
+
+/* A seed (node, weight) on input; a reached node (node, score) on output. */
+typedef struct {
+    uint32_t node;
+    float score;
+} RgdbScored;
+
+typedef struct {
+    float prior_strength;     /* pseudo-count mass on the relation prior */
+    float floor;              /* minimum off-diagonal relation similarity */
+    float decay;              /* count decay per rebuild; 1.0 = off */
+    uint32_t rebuild_every_n; /* auto-refresh cadence in feedback events; 0 = manual */
+} RgdbTransitionConfig;
+
+typedef struct {
+    uint32_t max_depth;
+    float min_intensity;
+    const float *depth_weights; /* NULL with n_depth_weights 0 = uniform; else exactly max_depth + 1 */
+    size_t n_depth_weights;
+} RgdbQueryParams;
+
+uint32_t rgdb_abi_version(void);
+const char *rgdb_last_error(void);
+
+/* similarity: n_relations * n_relations floats, row-major. Returns NULL on failure. */
+RgdbHandle *rgdb_engine_new(uint32_t n_nodes, const RgdbEdge *edges, size_t n_edges,
+                            const char *const *relation_names, size_t n_relations,
+                            const float *similarity, const RgdbTransitionConfig *cfg);
+void rgdb_engine_free(RgdbHandle *engine);
+
+/* Estimated heap held by the engine's graph, in bytes. */
+size_t rgdb_engine_heap_bytes(const RgdbHandle *engine);
+
+/* Every reached node with its score, unsorted. On success (0) release *out with rgdb_scored_free. */
+int32_t rgdb_engine_query(const RgdbHandle *engine, const RgdbScored *seeds, size_t n_seeds,
+                          const RgdbQueryParams *params, RgdbScored **out, size_t *out_len);
+void rgdb_scored_free(RgdbScored *p, size_t len);
+
+#ifdef __cplusplus
+}
+#endif
+#endif /* RGDB_H */
