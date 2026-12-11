@@ -96,3 +96,34 @@ fn errors_are_reported_not_panicked() {
     unsafe { rgdb_engine_free(h) };
     unsafe { rgdb_engine_free(std::ptr::null_mut()) };
 }
+
+#[test]
+fn hinted_query_learns_depth_from_feedback() {
+    let es = edges();
+    let h = new_engine(4, &es, &NAMES);
+    let seeds = [RgdbScored { node: 0, score: 1.0 }];
+    let p = RgdbQueryParams { max_depth: 4, min_intensity: 0.0, depth_weights: std::ptr::null(), n_depth_weights: 0 };
+    let run = |hint: u32| {
+        let (mut out, mut len, mut qid) = (std::ptr::null_mut(), 0usize, 0u64);
+        assert_eq!(unsafe { rgdb_engine_query_hinted(h, seeds.as_ptr(), 1, &p, hint, &mut out, &mut len, &mut qid) }, 0, "{}", last_error());
+        let v = unsafe { std::slice::from_raw_parts(out, len) }.to_vec();
+        unsafe { rgdb_scored_free(out, len) };
+        (v, qid)
+    };
+    let score = |v: &[RgdbScored], n: u32| v.iter().find(|s| s.node == n).map_or(0.0, |s| s.score);
+    // Cold start, hint 2: only depth-2 arrivals score, so node 1 (depth 1) scores 0.
+    let (v, _) = run(2);
+    assert_eq!(score(&v, 1), 0.0);
+    // Feedback says depth-2 questions are answered at node 1 (depth 1); learning shifts weight there.
+    for _ in 0..50 {
+        let (_, qid) = run(2);
+        assert_eq!(unsafe { rgdb_engine_feedback(h, qid, 1, 1.0) }, 0, "{}", last_error());
+    }
+    let (v, _) = run(2);
+    assert!(score(&v, 1) > 0.0, "depth weighting did not learn: {v:?}");
+    assert_ne!(unsafe { rgdb_engine_feedback(h, 999_999, 1, 1.0) }, 0);
+    let p3 = RgdbQueryParams { max_depth: 3, ..p };
+    let (mut out, mut len) = (std::ptr::null_mut(), 0usize);
+    assert_ne!(unsafe { rgdb_engine_query_hinted(h, seeds.as_ptr(), 1, &p3, 2, &mut out, &mut len, std::ptr::null_mut()) }, 0);
+    unsafe { rgdb_engine_free(h) };
+}

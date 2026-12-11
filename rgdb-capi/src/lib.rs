@@ -164,7 +164,7 @@ pub unsafe extern "C" fn rgdb_engine_new(
         let heap_bytes = (n + 1) * 8
             + n_edges * (4 + size_of::<EdgeProps>())
             + n * (size_of::<NodeProps>() + 4);
-        let engine = RgdbEngine::with_engine_config(g, vocab, tcfg, EngineConfig::default());
+        let engine = RgdbEngine::with_engine_config(g, vocab, tcfg, EngineConfig { depth_profile_learning: true, ..EngineConfig::default() });
         Ok(Box::into_raw(Box::new(RgdbHandle { engine, heap_bytes })))
     })
 }
@@ -187,11 +187,10 @@ pub unsafe extern "C" fn rgdb_engine_heap_bytes(h: *const RgdbHandle) -> usize {
     h.as_ref().map_or(0, |h| h.heap_bytes)
 }
 
-/// Propagates from `seeds` and returns every reached node with its score, in engine order (not sorted).
-/// On success `*out` / `*out_len` hold an array to release with `rgdb_scored_free`; returns 0. Non-zero on failure.
+/// Every reached node with its score, unsorted. On success (0) release `*out` with `rgdb_scored_free`.
 ///
 /// # Safety
-/// `h` is a live handle; pointers are valid for their stated lengths; `out` and `out_len` are writable.
+/// `seeds` valid for `n_seeds`; `params`, `out`, `out_len` non-NULL and valid.
 #[no_mangle]
 pub unsafe extern "C" fn rgdb_engine_query(
     h: *const RgdbHandle,
@@ -201,36 +200,88 @@ pub unsafe extern "C" fn rgdb_engine_query(
     out: *mut *mut RgdbScored,
     out_len: *mut usize,
 ) -> i32 {
+    guard(1, || query(h, seeds, n_seeds, params, None, out, out_len, std::ptr::null_mut()))
+}
+
+/// As `rgdb_engine_query`, plus a hop hint and a query id for `rgdb_engine_feedback`. With
+/// `depth_weights` empty, the hint selects the depth weighting learned for that hop count
+/// (cold start: score only arrivals at that depth). `out_query_id` may be NULL.
+///
+/// # Safety
+/// As `rgdb_engine_query`; `out_query_id` NULL or valid.
+#[no_mangle]
+pub unsafe extern "C" fn rgdb_engine_query_hinted(
+    h: *const RgdbHandle,
+    seeds: *const RgdbScored,
+    n_seeds: usize,
+    params: *const RgdbQueryParams,
+    hop_hint: u32,
+    out: *mut *mut RgdbScored,
+    out_len: *mut usize,
+    out_query_id: *mut u64,
+) -> i32 {
+    guard(1, || query(h, seeds, n_seeds, params, Some(hop_hint as usize), out, out_len, out_query_id))
+}
+
+/// Report that `target` was a good (`signal` > 0) or wrong (< 0) answer to query `query_id`;
+/// the engine learns relation transitions and per-hop depth weighting from it. Returns 0 on success.
+///
+/// # Safety
+/// `h` non-NULL and valid.
+#[no_mangle]
+pub unsafe extern "C" fn rgdb_engine_feedback(h: *const RgdbHandle, query_id: u64, target: u32, signal: f32) -> i32 {
     guard(1, || {
         let h = h.as_ref().ok_or("engine is NULL")?;
-        let p = params.as_ref().ok_or("params is NULL")?;
-        if out.is_null() || out_len.is_null() {
-            return Err("out / out_len is NULL".into());
-        }
-        let n_nodes = h.engine.graph().num_nodes();
-        let seeds: Vec<(u32, f32)> = slice(seeds, n_seeds, "seeds")?.iter().map(|s| (s.node, s.score)).collect();
-        if let Some(&(bad, _)) = seeds.iter().find(|s| s.0 as usize >= n_nodes) {
-            return Err(format!("seed node {bad} out of range (n_nodes {n_nodes})"));
-        }
-        let max_depth = p.max_depth as usize;
-        let dw = slice(p.depth_weights, p.n_depth_weights, "depth_weights")?;
-        let depth_weights = if dw.is_empty() {
-            None
-        } else {
-            Some(DepthWeights::from_vec(dw.to_vec(), max_depth).map_err(|e| format!("depth_weights: {e}"))?)
-        };
-        let params = PropagationParams { max_depth, min_intensity: p.min_intensity, depth_weights, schedule: None };
-        let ranked: Box<[RgdbScored]> = h
-            .engine
-            .query(&seeds, None, None, &params)
-            .ranked
-            .into_iter()
-            .map(|(node, score)| RgdbScored { node, score })
-            .collect();
-        *out_len = ranked.len();
-        *out = Box::into_raw(ranked) as *mut RgdbScored;
+        h.engine.record_feedback(query_id, target, signal).map_err(|e| format!("feedback: {e}"))?;
         Ok(0)
     })
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn query(
+    h: *const RgdbHandle,
+    seeds: *const RgdbScored,
+    n_seeds: usize,
+    params: *const RgdbQueryParams,
+    hop_hint: Option<usize>,
+    out: *mut *mut RgdbScored,
+    out_len: *mut usize,
+    out_query_id: *mut u64,
+) -> Result<i32, String> {
+    let h = h.as_ref().ok_or("engine is NULL")?;
+    let p = params.as_ref().ok_or("params is NULL")?;
+    if out.is_null() || out_len.is_null() {
+        return Err("out / out_len is NULL".into());
+    }
+    let n_nodes = h.engine.graph().num_nodes();
+    let seeds: Vec<(u32, f32)> = slice(seeds, n_seeds, "seeds")?.iter().map(|s| (s.node, s.score)).collect();
+    if let Some(&(bad, _)) = seeds.iter().find(|s| s.0 as usize >= n_nodes) {
+        return Err(format!("seed node {bad} out of range (n_nodes {n_nodes})"));
+    }
+    let max_depth = p.max_depth as usize;
+    // The engine's learned depth profile covers depths 0..=4; at any other max_depth a hint
+    // would silently fall back to uniform weighting, so refuse it.
+    if hop_hint.is_some() && max_depth != 4 {
+        return Err(format!("hinted queries need max_depth 4 (got {max_depth})"));
+    }
+    if hop_hint.is_some_and(|k| k > max_depth) {
+        return Err(format!("hop_hint above max_depth {max_depth}"));
+    }
+    let dw = slice(p.depth_weights, p.n_depth_weights, "depth_weights")?;
+    let depth_weights = if dw.is_empty() {
+        None
+    } else {
+        Some(DepthWeights::from_vec(dw.to_vec(), max_depth).map_err(|e| format!("depth_weights: {e}"))?)
+    };
+    let params = PropagationParams { max_depth, min_intensity: p.min_intensity, depth_weights, schedule: None };
+    let res = h.engine.query(&seeds, None, hop_hint, &params);
+    let ranked: Box<[RgdbScored]> = res.ranked.into_iter().map(|(node, score)| RgdbScored { node, score }).collect();
+    *out_len = ranked.len();
+    *out = Box::into_raw(ranked) as *mut RgdbScored;
+    if !out_query_id.is_null() {
+        *out_query_id = res.query_id;
+    }
+    Ok(0)
 }
 
 /// # Safety
