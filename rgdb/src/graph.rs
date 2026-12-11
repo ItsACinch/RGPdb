@@ -292,6 +292,65 @@ impl Graph {
         Ok(graph)
     }
 
+    /// Build the graph straight from a flat edge list, `edge(&e) -> (src, dst, props)`, without
+    /// per-node lists: peak memory is the caller's list plus the CSR graph. Each node keeps its
+    /// out-edges in input order, so this equals `from_adjacency` over the same edges grouped by source.
+    ///
+    /// # Errors
+    /// Returns `GraphError` if `num_nodes` is 0 or too large, there are too many edges, or an edge
+    /// names a node `>= num_nodes`.
+    pub fn from_edges<E>(
+        num_nodes: usize,
+        edges: &[E],
+        edge: impl Fn(&E) -> (NodeId, NodeId, EdgeProps),
+        default_node_props: NodeProps,
+    ) -> Result<Self, GraphError> {
+        if num_nodes == 0 || num_nodes > MAX_NODES {
+            return Err(GraphError::InvalidSize(format!("num_nodes {num_nodes} not in 1..={MAX_NODES}")));
+        }
+        if edges.len() > MAX_EDGES {
+            return Err(GraphError::InvalidSize(format!("Total edges {} exceeds maximum {}", edges.len(), MAX_EDGES)));
+        }
+        // Pass 1: out-degree into row_ptr[u + 1], then prefix sums: row_ptr[u] = start of u's edges.
+        let mut row_ptr = vec![0usize; num_nodes + 1];
+        for (i, e) in edges.iter().enumerate() {
+            let (u, v, _) = edge(e);
+            let (u, v) = (node_id_to_usize(u)?, node_id_to_usize(v)?);
+            if u >= num_nodes || v >= num_nodes {
+                return Err(GraphError::CorruptedStructure(format!(
+                    "edge {i}: node out of range ({u} -> {v}, num_nodes {num_nodes})"
+                )));
+            }
+            row_ptr[u + 1] += 1;
+        }
+        for u in 0..num_nodes {
+            row_ptr[u + 1] += row_ptr[u];
+        }
+        // Pass 2: place each edge at its source's cursor (row_ptr[u] advances to the next node's start).
+        let mut col_idx = vec![0 as NodeId; edges.len()];
+        let mut edge_props = vec![EdgeProps::default(); edges.len()];
+        for e in edges {
+            let (u, v, p) = edge(e);
+            let at = &mut row_ptr[u as usize];
+            col_idx[*at] = v;
+            edge_props[*at] = p;
+            *at += 1;
+        }
+        // Each cursor now holds the next node's start: shift right to restore the starts.
+        row_ptr.copy_within(0..num_nodes, 1);
+        row_ptr[0] = 0;
+        let graph = Self {
+            num_nodes,
+            row_ptr,
+            col_idx,
+            node_props: vec![default_node_props; num_nodes],
+            edge_props,
+            room_map: vec![0; num_nodes],
+        };
+        graph.validate()?;
+        Ok(graph)
+    }
+
     /// Validate graph structure integrity.
     ///
     /// Checks:
@@ -408,5 +467,46 @@ impl Graph {
             }
         }
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ep(relation: RelationId, attenuation: f32) -> EdgeProps {
+        EdgeProps { attenuation, relation, is_portal: relation % 3 == 0 }
+    }
+
+    #[test]
+    fn from_edges_equals_from_adjacency_with_sources_interleaved() {
+        // sources interleaved and some nodes edgeless (0, 5, 6): per-node order must follow input order
+        let n = 7;
+        let mut edges = Vec::new();
+        let mut x: u32 = 17;
+        for i in 0..200u32 {
+            x = x.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            let src = [1, 2, 3, 4][(x >> 8) as usize % 4];
+            edges.push((src, (x >> 16) % n as u32, ep((i % 11) as RelationId, i as f32 / 200.0)));
+        }
+        let mut adj: Vec<Vec<(NodeId, EdgeProps)>> = vec![Vec::new(); n];
+        for &(s, d, p) in &edges {
+            adj[s as usize].push((d, p));
+        }
+        let a = Graph::from_adjacency(n, adj, NodeProps::default()).unwrap();
+        let b = Graph::from_edges(n, &edges, |e| *e, NodeProps::default()).unwrap();
+        assert_eq!(a.row_ptr(), b.row_ptr());
+        assert_eq!(a.col_idx(), b.col_idx());
+        let props = |g: &Graph| g.edge_props().iter().map(|p| (p.attenuation, p.relation, p.is_portal)).collect::<Vec<_>>();
+        assert_eq!(props(&a), props(&b));
+        assert_eq!(b.row_ptr()[1], 0); // node 0 has no edges
+    }
+
+    #[test]
+    fn from_edges_rejects_out_of_range_nodes() {
+        let edges = [(0u32, 3u32, ep(0, 0.0))];
+        assert!(Graph::from_edges(3, &edges, |e| *e, NodeProps::default()).is_err());
+        assert!(Graph::from_edges(0, &[] as &[(u32, u32, EdgeProps)], |e| *e, NodeProps::default()).is_err());
+        assert_eq!(Graph::from_edges(2, &[] as &[(u32, u32, EdgeProps)], |e| *e, NodeProps::default()).unwrap().num_edges(), 0);
     }
 }
