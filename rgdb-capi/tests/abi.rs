@@ -127,3 +127,49 @@ fn hinted_query_learns_depth_from_feedback() {
     assert_ne!(unsafe { rgdb_engine_query_hinted(h, seeds.as_ptr(), 1, &p3, 2, &mut out, &mut len, std::ptr::null_mut()) }, 0);
     unsafe { rgdb_engine_free(h) };
 }
+
+#[test]
+fn learned_state_survives_save_and_restore() {
+    let es = edges();
+    let seeds = [RgdbScored { node: 0, score: 1.0 }];
+    let p = RgdbQueryParams { max_depth: 4, min_intensity: 0.0, depth_weights: std::ptr::null(), n_depth_weights: 0 };
+    let run = |h: *const RgdbHandle| {
+        let (mut out, mut len, mut qid) = (std::ptr::null_mut(), 0usize, 0u64);
+        assert_eq!(unsafe { rgdb_engine_query_hinted(h, seeds.as_ptr(), 1, &p, 2, &mut out, &mut len, &mut qid) }, 0, "{}", last_error());
+        let mut v = unsafe { std::slice::from_raw_parts(out, len) }.to_vec();
+        unsafe { rgdb_scored_free(out, len) };
+        v.sort_by_key(|s| s.node);
+        (v.iter().map(|s| (s.node, s.score)).collect::<Vec<_>>(), qid)
+    };
+    let trained = new_engine(4, &es, &NAMES);
+    for _ in 0..50 {
+        let (_, qid) = run(trained);
+        assert_eq!(unsafe { rgdb_engine_feedback(trained, qid, 1, 1.0) }, 0, "{}", last_error());
+    }
+    let dir = std::env::temp_dir().join(format!("rgdb-capi-restore-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = CString::new(dir.join("dg.transitions").to_str().unwrap()).unwrap();
+    assert_eq!(unsafe { rgdb_engine_save(trained, path.as_ptr()) }, 0, "{}", last_error());
+
+    let fresh = new_engine(4, &es, &NAMES);
+    assert_ne!(run(fresh).0, run(trained).0, "precondition: a fresh engine ranks differently");
+    assert_eq!(unsafe { rgdb_engine_restore(fresh, path.as_ptr()) }, 0, "{}", last_error());
+    // a restore rebuilds the similarity matrix from the saved counts at once; the trained engine only does
+    // that every rebuild_every_n events, so bring it to the same point before comparing
+    assert_eq!(unsafe { rgdb_engine_restore(trained, path.as_ptr()) }, 0, "{}", last_error());
+    assert_eq!(run(fresh).0, run(trained).0, "restored engine must rank as the trained one");
+    let cold = new_engine(4, &es, &NAMES);
+    assert_ne!(run(fresh).0, run(cold).0, "the restore must carry the learning");
+
+    // a different relation vocabulary is refused, and NULL / missing paths are errors, not crashes
+    let other = new_engine(4, &es, &["w", "x", "y", "z"]);
+    assert_ne!(unsafe { rgdb_engine_restore(other, path.as_ptr()) }, 0);
+    assert!(last_error().contains("restore"), "{}", last_error());
+    assert_ne!(unsafe { rgdb_engine_restore(fresh, std::ptr::null()) }, 0);
+    let missing = CString::new(dir.join("nope").to_str().unwrap()).unwrap();
+    assert_ne!(unsafe { rgdb_engine_restore(fresh, missing.as_ptr()) }, 0);
+    for h in [trained, fresh, other, cold] {
+        unsafe { rgdb_engine_free(h) };
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}

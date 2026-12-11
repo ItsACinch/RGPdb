@@ -76,6 +76,16 @@ int32_t rgdb_engine_query_hinted(const RgdbHandle *engine, const RgdbScored *see
  * relation transitions and per-hop depth weighting from it. 0 on success. */
 int32_t rgdb_engine_feedback(const RgdbHandle *engine, uint64_t query_id, uint32_t target, float signal);
 
+/* Write the learned state (relation transitions, per-hop depth weighting, reranker) to path plus the
+ * path.depthprofile / path.reranker sidecars; the graph is not saved. 0 on success. */
+int32_t rgdb_engine_save(const RgdbHandle *engine, const char *path);
+
+/* Replace the learned state with what rgdb_engine_save wrote to path. The saved relation names must equal
+ * the engine's, in order; the graph may differ (e.g. rebuilt from newer data). Similarity is rebuilt from the saved counts at once.
+ * Feedback on queries made
+ * before the restore is refused afterwards. On failure the engine is unchanged. 0 on success. */
+int32_t rgdb_engine_restore(const RgdbHandle *engine, const char *path);
+
 #ifdef __cplusplus
 }
 #endif
