@@ -200,7 +200,7 @@ pub unsafe extern "C" fn rgdb_engine_query(
     out: *mut *mut RgdbScored,
     out_len: *mut usize,
 ) -> i32 {
-    guard(1, || query(h, seeds, n_seeds, params, None, out, out_len, std::ptr::null_mut()))
+    guard(1, || query(h, seeds, n_seeds, params, None, None, out, out_len, std::ptr::null_mut()))
 }
 
 /// As `rgdb_engine_query`, plus a hop hint and a query id for `rgdb_engine_feedback`. With
@@ -220,7 +220,29 @@ pub unsafe extern "C" fn rgdb_engine_query_hinted(
     out_len: *mut usize,
     out_query_id: *mut u64,
 ) -> i32 {
-    guard(1, || query(h, seeds, n_seeds, params, Some(hop_hint as usize), out, out_len, out_query_id))
+    guard(1, || query(h, seeds, n_seeds, params, Some(hop_hint as usize), None, out, out_len, out_query_id))
+}
+
+/// As `rgdb_engine_query_hinted`, with a depth-profile class chosen by the caller (for example its
+/// seed table). Question shapes that share a hop count but answer at different depths then learn their
+/// own weighting; a class with little feedback uses the weighting shared by all queries.
+///
+/// # Safety
+/// As `rgdb_engine_query_hinted`.
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn rgdb_engine_query_hinted_class(
+    h: *const RgdbHandle,
+    seeds: *const RgdbScored,
+    n_seeds: usize,
+    params: *const RgdbQueryParams,
+    hop_hint: u32,
+    profile_class: u32,
+    out: *mut *mut RgdbScored,
+    out_len: *mut usize,
+    out_query_id: *mut u64,
+) -> i32 {
+    guard(1, || query(h, seeds, n_seeds, params, Some(hop_hint as usize), Some(profile_class), out, out_len, out_query_id))
 }
 
 /// Report that `target` was a good (`signal` > 0) or wrong (< 0) answer to query `query_id`;
@@ -283,6 +305,7 @@ unsafe fn query(
     n_seeds: usize,
     params: *const RgdbQueryParams,
     hop_hint: Option<usize>,
+    profile_class: Option<u32>,
     out: *mut *mut RgdbScored,
     out_len: *mut usize,
     out_query_id: *mut u64,
@@ -313,7 +336,7 @@ unsafe fn query(
         Some(DepthWeights::from_vec(dw.to_vec(), max_depth).map_err(|e| format!("depth_weights: {e}"))?)
     };
     let params = PropagationParams { max_depth, min_intensity: p.min_intensity, depth_weights, schedule: None };
-    let res = h.engine.query(&seeds, None, hop_hint, &params);
+    let res = h.engine.query_classed(&seeds, None, hop_hint, profile_class, &params);
     let ranked: Box<[RgdbScored]> = res.ranked.into_iter().map(|(node, score)| RgdbScored { node, score }).collect();
     *out_len = ranked.len();
     *out = Box::into_raw(ranked) as *mut RgdbScored;
