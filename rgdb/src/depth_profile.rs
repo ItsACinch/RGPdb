@@ -1,6 +1,11 @@
 //! Learned soft depth weights: per hop-class, the arrival-depth profile of rewarded
 //! answers relative to background mass. Prior is `terminal(k)`, so cold start
 //! reproduces the shipped hard-terminal behavior; evidence smooths it.
+//!
+//! Optional profile classes: a caller can tag a query with a class (for example the seed's table), so
+//! question shapes that share a hop count but answer at different depths learn apart. Every event also
+//! feeds the shared profile, and a class's prior is the shared profile's weights, so a class with little
+//! evidence behaves like the shared one.
 
 use thiserror::Error;
 
@@ -31,12 +36,17 @@ impl Default for DepthProfileConfig {
 }
 
 /// Per hop-class `k in 0..=max_depth`: accumulated answer and background mass per depth.
+/// Caps the classes a snapshot may hold, before allocating.
+const MAX_CLASSES: u32 = 4096;
+
 #[derive(Debug, Clone)]
 pub struct DepthProfileStore {
     max_depth: usize,
     // Row-major [hop][depth], each (max_depth+1) x (max_depth+1).
     answer: Vec<f32>,
     background: Vec<f32>,
+    /// class -> (answer, background), same layout as the shared pair.
+    classes: std::collections::BTreeMap<u32, (Vec<f32>, Vec<f32>)>,
     cfg: DepthProfileConfig,
     events_since_rebuild: u32,
 }
@@ -48,6 +58,7 @@ impl DepthProfileStore {
             max_depth,
             answer: vec![0.0; sz],
             background: vec![0.0; sz],
+            classes: Default::default(),
             cfg,
             events_since_rebuild: 0,
         }
@@ -62,16 +73,50 @@ impl DepthProfileStore {
     /// received at depth d; `background_profile[d]` = total mass at depth d over all
     /// nodes. Both length `max_depth+1`; out-of-range hops and lengths are ignored.
     pub fn record(&mut self, hop: usize, answer_profile: &[f32], background_profile: &[f32], signal: f32) {
+        self.record_class(None, hop, answer_profile, background_profile, signal);
+    }
+
+    /// As `record`; with a class, the event also feeds that class's profile.
+    pub fn record_class(&mut self, class: Option<u32>, hop: usize, answer_profile: &[f32], background_profile: &[f32], signal: f32) {
         let w = self.max_depth + 1;
         if hop > self.max_depth || answer_profile.len() != w || background_profile.len() != w {
             return;
         }
-        for d in 0..w {
-            let idx = hop * w + d;
-            self.answer[idx] = (self.answer[idx] + signal * answer_profile[d]).max(0.0);
-            self.background[idx] = (self.background[idx] + signal * background_profile[d]).max(0.0);
+        let add = |answer: &mut [f32], background: &mut [f32]| {
+            for d in 0..w {
+                let idx = hop * w + d;
+                answer[idx] = (answer[idx] + signal * answer_profile[d]).max(0.0);
+                background[idx] = (background[idx] + signal * background_profile[d]).max(0.0);
+            }
+        };
+        add(&mut self.answer, &mut self.background);
+        if let Some(c) = class {
+            let sz = w * w;
+            let (a, b) = self.classes.entry(c).or_insert_with(|| (vec![0.0; sz], vec![0.0; sz]));
+            add(a, b);
         }
         self.events_since_rebuild = self.events_since_rebuild.saturating_add(1);
+    }
+
+    /// Classes with evidence, ascending.
+    pub fn classes(&self) -> Vec<u32> { self.classes.keys().copied().collect() }
+
+    /// Weights for hop-class `k` under profile `class`: the class's own evidence with the shared
+    /// profile's weights as its prior (same pseudo-count mass as the `terminal(k)` prior). No class, or
+    /// one with no evidence yet, gives exactly `weights_for(k)`.
+    pub fn weights_for_class(&self, class: Option<u32>, hop: usize) -> DepthWeights {
+        let shared = self.weights_for(hop);
+        let Some((a, b)) = class.and_then(|c| self.classes.get(&c)) else { return shared };
+        let w = self.max_depth + 1;
+        let hop = hop.min(self.max_depth);
+        let k = self.cfg.prior_strength;
+        let g = shared.as_slice();
+        let raw: Vec<f32> = (0..w).map(|d| (a[hop * w + d] + k * g[d]) / (b[hop * w + d] + k + self.cfg.floor)).collect();
+        let m = raw.iter().cloned().fold(0.0f32, f32::max);
+        if m <= 0.0 {
+            return shared;
+        }
+        DepthWeights::from_vec(raw.iter().map(|x| (x / m).clamp(0.0, 1.0)).collect(), self.max_depth).unwrap_or(shared)
     }
 
     /// Soft `DepthWeights` for hop-class `k`. Discriminative ratio of answer to
@@ -117,13 +162,21 @@ impl DepthProfileStore {
         use std::io::Write;
         let mut f = std::fs::File::create(tmp)?;
         f.write_all(b"RGDP")?;
-        f.write_u32::<LittleEndian>(1)?; // version
+        // version 1 has no classes; 2 appends them, so a store without classes stays readable by older builds
+        f.write_u32::<LittleEndian>(if self.classes.is_empty() { 1 } else { 2 })?;
         f.write_u32::<LittleEndian>(self.max_depth as u32)?;
         for &x in &self.answer { f.write_f32::<LittleEndian>(x)?; }
         for &x in &self.background { f.write_f32::<LittleEndian>(x)?; }
         f.write_f32::<LittleEndian>(self.cfg.prior_strength)?;
         f.write_f32::<LittleEndian>(self.cfg.floor)?;
         f.write_u32::<LittleEndian>(self.cfg.rebuild_every_n)?;
+        if !self.classes.is_empty() {
+            f.write_u32::<LittleEndian>(self.classes.len() as u32)?;
+            for (c, (a, b)) in &self.classes {
+                f.write_u32::<LittleEndian>(*c)?;
+                for &x in a.iter().chain(b) { f.write_f32::<LittleEndian>(x)?; }
+            }
+        }
         f.flush()?;
         Ok(())
     }
@@ -140,7 +193,7 @@ impl DepthProfileStore {
             return Err(DepthProfileError::Corrupt("bad magic".into()));
         }
         let version = f.read_u32::<LittleEndian>()?;
-        if version != 1 {
+        if version != 1 && version != 2 {
             return Err(DepthProfileError::Corrupt(format!("unsupported version {version}")));
         }
         let max_depth = f.read_u32::<LittleEndian>()? as usize;
@@ -163,7 +216,22 @@ impl DepthProfileStore {
             floor: f.read_f32::<LittleEndian>()?,
             rebuild_every_n: f.read_u32::<LittleEndian>()?,
         };
-        Ok(Self { max_depth, answer, background, cfg, events_since_rebuild: 0 })
+        let mut classes = std::collections::BTreeMap::new();
+        if version == 2 {
+            let n = f.read_u32::<LittleEndian>()?;
+            if n > MAX_CLASSES || (n as u64).saturating_mul(4 + 8 * sz as u64) > file_len {
+                return Err(DepthProfileError::Corrupt(format!("{n} classes do not fit the file")));
+            }
+            for _ in 0..n {
+                let c = f.read_u32::<LittleEndian>()?;
+                let mut a = vec![0.0f32; sz];
+                for x in a.iter_mut() { *x = f.read_f32::<LittleEndian>()?; }
+                let mut b = vec![0.0f32; sz];
+                for x in b.iter_mut() { *x = f.read_f32::<LittleEndian>()?; }
+                classes.insert(c, (a, b));
+            }
+        }
+        Ok(Self { max_depth, answer, background, classes, cfg, events_since_rebuild: 0 })
     }
 }
 
@@ -218,6 +286,29 @@ mod tests {
         let t = DepthProfileStore::load(path).unwrap();
         assert_eq!(t.weights_for(3).as_slice(), s.weights_for(3).as_slice());
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn classes_learn_apart_and_start_from_the_shared_profile() {
+        let mut s = store(4);
+        // class 1 answers at depth 2, class 2 at depth 4, both asked as hop 2
+        for _ in 0..60 {
+            s.record_class(Some(1), 2, &[0.0, 0.0, 1.0, 0.0, 0.0], &[1.0; 5], 1.0);
+            s.record_class(Some(2), 2, &[0.0, 0.0, 0.0, 0.0, 1.0], &[1.0; 5], 1.0);
+        }
+        let (c1, c2) = (s.weights_for_class(Some(1), 2), s.weights_for_class(Some(2), 2));
+        assert!(c1.as_slice()[2] > c1.as_slice()[4], "class 1 keeps depth 2: {:?}", c1.as_slice());
+        assert!(c2.as_slice()[4] > c2.as_slice()[2], "class 2 moves to depth 4: {:?}", c2.as_slice());
+        // an unseen class and no class both get the shared profile
+        assert_eq!(s.weights_for_class(Some(9), 2).as_slice(), s.weights_for(2).as_slice());
+        assert_eq!(s.weights_for_class(None, 2).as_slice(), s.weights_for(2).as_slice());
+
+        let path = "test_depth_profile_classes.bin";
+        s.save(path).unwrap();
+        let t = DepthProfileStore::load(path).unwrap();
+        let _ = std::fs::remove_file(path);
+        assert_eq!(t.classes(), vec![1, 2]);
+        assert_eq!(t.weights_for_class(Some(2), 2).as_slice(), c2.as_slice());
     }
 
     #[test]

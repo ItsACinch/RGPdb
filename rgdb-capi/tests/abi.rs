@@ -173,3 +173,41 @@ fn learned_state_survives_save_and_restore() {
     }
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn profile_classes_learn_apart() {
+    let es = edges();
+    let h = new_engine(4, &es, &NAMES);
+    let seeds = [RgdbScored { node: 0, score: 1.0 }];
+    let p = RgdbQueryParams { max_depth: 4, min_intensity: 0.0, depth_weights: std::ptr::null(), n_depth_weights: 0 };
+    let run = |class: Option<u32>| {
+        let (mut out, mut len, mut qid) = (std::ptr::null_mut(), 0usize, 0u64);
+        let rc = match class {
+            Some(c) => unsafe { rgdb_engine_query_hinted_class(h, seeds.as_ptr(), 1, &p, 2, c, &mut out, &mut len, &mut qid) },
+            None => unsafe { rgdb_engine_query_hinted(h, seeds.as_ptr(), 1, &p, 2, &mut out, &mut len, &mut qid) },
+        };
+        assert_eq!(rc, 0, "{}", last_error());
+        let v = unsafe { std::slice::from_raw_parts(out, len) }.to_vec();
+        unsafe { rgdb_scored_free(out, len) };
+        (v, qid)
+    };
+    let score = |v: &[RgdbScored], n: u32| v.iter().find(|s| s.node == n).map_or(0.0, |s| s.score);
+    // hop-2 questions of class 7 are answered at node 1 (depth 1), those of class 8 at node 2 (depth 2)
+    for _ in 0..50 {
+        let (_, q7) = run(Some(7));
+        assert_eq!(unsafe { rgdb_engine_feedback(h, q7, 1, 1.0) }, 0, "{}", last_error());
+        let (_, q8) = run(Some(8));
+        assert_eq!(unsafe { rgdb_engine_feedback(h, q8, 2, 1.0) }, 0, "{}", last_error());
+    }
+    let ratio = |v: &[RgdbScored]| score(v, 1) / score(v, 2).max(1e-9);
+    let (c7, _) = run(Some(7));
+    let (c8, _) = run(Some(8));
+    let (shared, _) = run(None);
+    assert!(ratio(&c7) > ratio(&shared) && ratio(&shared) > ratio(&c8), "c7 {c7:?}
+shared {shared:?}
+c8 {c8:?}");
+    // a class with no feedback ranks like the shared weighting
+    let (c9, _) = run(Some(9));
+    assert_eq!(ratio(&c9), ratio(&shared));
+    unsafe { rgdb_engine_free(h) };
+}

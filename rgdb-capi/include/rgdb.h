@@ -72,6 +72,13 @@ int32_t rgdb_engine_query_hinted(const RgdbHandle *engine, const RgdbScored *see
                                  const RgdbQueryParams *params, uint32_t hop_hint,
                                  RgdbScored **out, size_t *out_len, uint64_t *out_query_id);
 
+/* As rgdb_engine_query_hinted, with a depth-profile class picked by the caller (e.g. its seed table):
+ * shapes that share a hop count but answer at different depths learn their own weighting. Every query also
+ * trains the shared weighting, which is a class's starting point. */
+int32_t rgdb_engine_query_hinted_class(const RgdbHandle *engine, const RgdbScored *seeds, size_t n_seeds,
+                                       const RgdbQueryParams *params, uint32_t hop_hint, uint32_t profile_class,
+                                       RgdbScored **out, size_t *out_len, uint64_t *out_query_id);
+
 /* Report target as a good (signal > 0) or wrong (< 0) answer to query_id; the engine learns
  * relation transitions and per-hop depth weighting from it. 0 on success. */
 int32_t rgdb_engine_feedback(const RgdbHandle *engine, uint64_t query_id, uint32_t target, float signal);
