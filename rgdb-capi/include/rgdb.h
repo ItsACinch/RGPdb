@@ -65,6 +65,17 @@ int32_t rgdb_engine_query(const RgdbHandle *engine, const RgdbScored *seeds, siz
                           const RgdbQueryParams *params, RgdbScored **out, size_t *out_len);
 void rgdb_scored_free(RgdbScored *p, size_t len);
 
+/* As rgdb_engine_query, plus a hop hint (0..4; params->max_depth must be 4) and a query id for rgdb_engine_feedback.
+ * With no depth_weights, the hint selects the depth weighting learned for that hop count
+ * (cold start: only arrivals at that depth score). out_query_id may be NULL. */
+int32_t rgdb_engine_query_hinted(const RgdbHandle *engine, const RgdbScored *seeds, size_t n_seeds,
+                                 const RgdbQueryParams *params, uint32_t hop_hint,
+                                 RgdbScored **out, size_t *out_len, uint64_t *out_query_id);
+
+/* Report target as a good (signal > 0) or wrong (< 0) answer to query_id; the engine learns
+ * relation transitions and per-hop depth weighting from it. 0 on success. */
+int32_t rgdb_engine_feedback(const RgdbHandle *engine, uint64_t query_id, uint32_t target, float signal);
+
 #ifdef __cplusplus
 }
 #endif
