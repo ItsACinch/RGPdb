@@ -131,7 +131,6 @@ pub unsafe extern "C" fn rgdb_engine_new(
         let sim = slice(similarity, n_relations * n_relations, "similarity")?;
         let cfg = cfg.as_ref().ok_or("cfg is NULL")?;
         let n = n_nodes as usize;
-        let mut adj: Vec<Vec<(u32, EdgeProps)>> = vec![Vec::new(); n];
         for (i, e) in edges.iter().enumerate() {
             if e.src as usize >= n || e.dst as usize >= n {
                 return Err(format!("edge {i}: node out of range ({} -> {}, n_nodes {n})", e.src, e.dst));
@@ -139,7 +138,6 @@ pub unsafe extern "C" fn rgdb_engine_new(
             if e.relation as usize >= n_relations {
                 return Err(format!("edge {i}: relation {} out of range (n_relations {n_relations})", e.relation));
             }
-            adj[e.src as usize].push((e.dst, EdgeProps { attenuation: e.attenuation, relation: e.relation, is_portal: e.is_portal != 0 }));
         }
         let names = names
             .iter()
@@ -151,7 +149,9 @@ pub unsafe extern "C" fn rgdb_engine_new(
                 CStr::from_ptr(p).to_str().map(str::to_string).map_err(|e| format!("relation_names[{i}]: {e}"))
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let g = Graph::from_adjacency(n, adj, NodeProps::default()).map_err(|e| format!("graph: {e}"))?;
+        // Straight into CSR from the caller's array: no per-node copy of the edges.
+        let edge = |e: &RgdbEdge| (e.src, e.dst, EdgeProps { attenuation: e.attenuation, relation: e.relation, is_portal: e.is_portal != 0 });
+        let g = Graph::from_edges(n, edges, edge, NodeProps::default()).map_err(|e| format!("graph: {e}"))?;
         let vocab = RelationVocab::new(names, sim.to_vec()).map_err(|e| format!("relation vocab: {e}"))?;
         let tcfg = TransitionConfig {
             prior_strength: cfg.prior_strength,
