@@ -81,6 +81,7 @@ struct QueryContext {
     params: PropagationParams,
     vocab: Arc<RelationVocab>,
     hop_hint: Option<usize>,
+    profile_class: Option<u32>,
     layered: LayeredResult,
     ranked_topk: Vec<(NodeId, f32)>,
     created: Instant,
@@ -268,12 +269,25 @@ impl RgdbEngine {
         hop_hint: Option<usize>,
         params: &PropagationParams,
     ) -> QueryResult {
+        self.query_classed(seeds, query_relation, hop_hint, None, params)
+    }
+
+    /// As `query`, with a depth-profile class: the hop hint resolves through the weighting learned for
+    /// that class (falling back to the shared one), and feedback on the result trains both.
+    pub fn query_classed(
+        &self,
+        seeds: &[(NodeId, f32)],
+        query_relation: Option<RelationId>,
+        hop_hint: Option<usize>,
+        profile_class: Option<u32>,
+        params: &PropagationParams,
+    ) -> QueryResult {
         // Resolve depth weights: caller override wins; else learned soft weights for the
         // hop hint (when its length fits); else the config default; else uniform.
         let resolved = if params.depth_weights.is_some() {
             params.clone()
         } else if let Some(k) = hop_hint {
-            let w = self.depth_profile.lock().unwrap().weights_for(k);
+            let w = self.depth_profile.lock().unwrap().weights_for_class(profile_class, k);
             if w.as_slice().len() == params.max_depth + 1 {
                 PropagationParams { depth_weights: Some(w), ..params.clone() }
             } else {
@@ -327,6 +341,7 @@ impl RgdbEngine {
                 params: resolved,
                 vocab,
                 hop_hint,
+                profile_class,
                 layered,
                 ranked_topk,
                 created: Instant::now(),
@@ -393,7 +408,7 @@ impl RgdbEngine {
                     }
                 }
                 let mut store = self.depth_profile.lock().unwrap();
-                store.record(k, &answer, &background, signal);
+                store.record_class(ctx.profile_class, k, &answer, &background, signal);
                 let n = store.config().rebuild_every_n;
                 if n > 0 && store.events_since_rebuild() >= n {
                     store.rebuild_marker(); // weights_for derives lazily on read; just reset the counter
