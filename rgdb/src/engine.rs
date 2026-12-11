@@ -177,17 +177,45 @@ impl RgdbEngine {
             }
         }
         let vocab = store.derive_vocab();
-        let dp_learning = engine_cfg.depth_profile_learning;
         let engine = Self::assemble(graph, store, vocab, engine_cfg);
-        let n_relations = engine.vocab().names().len();
+        engine.load_sidecars(path)?;
+        Ok(engine)
+    }
 
+    /// Replace this engine's learned state with what `save` wrote to `path`: the transition
+    /// counts (required) and the sidecars, under `load_with_engine_config`'s contract. The saved
+    /// relation names must equal the engine's, in order. Pending query contexts are dropped, so
+    /// feedback on queries made before the restore is refused.
+    /// Lets a caller that builds its graph itself (the C ABI) resume a trained engine.
+    pub fn restore_learned(&self, path: &str) -> Result<(), TransitionError> {
+        let store = TransitionStore::load(path)?;
+        if store.names() != self.vocab().names() {
+            return Err(TransitionError::Corrupt(format!(
+                "saved relations ({}) differ from the engine's ({})",
+                store.names().len(),
+                self.vocab().names().len()
+            )));
+        }
+        // validate and swap the sidecars before the store, so a bad sidecar leaves the engine untouched
+        self.load_sidecars(path)?;
+        let vocab = store.derive_vocab();
+        *self.store.lock().unwrap() = store;
+        self.vocab.store(Arc::new(vocab));
+        self.cache.lock().unwrap().clear();
+        Ok(())
+    }
+
+    /// Install the sidecars `save` wrote next to `path`. Absent = keep the current state;
+    /// present = must load and match the engine's shape (`max_depth` 4).
+    fn load_sidecars(&self, path: &str) -> Result<(), TransitionError> {
+        let n_relations = self.vocab().names().len();
         // The depth-profile sidecar is restored only when learning is enabled. Unlike
         // the reranker (whose application is gated at query time by reranker_enabled),
         // hop_hint always resolves through depth_profile.weights_for(k), so installing a
         // TRAINED profile under a disabled learner would silently change hop_hint
         // results. With learning off we keep the cold store, so hop_hint resolves to a
         // stable terminal(k) — identical to behavior before persistence existed.
-        if dp_learning {
+        let dp = if self.engine_cfg.depth_profile_learning {
             let dp_path = format!("{path}.depthprofile");
             if std::path::Path::new(&dp_path).exists() {
                 let dp = DepthProfileStore::load(&dp_path)?;
@@ -197,24 +225,34 @@ impl RgdbEngine {
                         dp.max_depth()
                     )));
                 }
-                *engine.depth_profile.lock().unwrap() = dp;
+                Some(dp)
+            } else {
+                None
             }
-        }
-
+        } else {
+            None
+        };
         let rr_path = format!("{path}.reranker");
-        if std::path::Path::new(&rr_path).exists() {
+        let rr = if std::path::Path::new(&rr_path).exists() {
             let rr = Reranker::load(&rr_path)?;
             if rr.n_relations() != n_relations || rr.max_depth() != 4 {
                 return Err(TransitionError::Corrupt(format!(
-                    "reranker sidecar shape (n_relations={}, max_depth={}) mismatches engine \
-                     (n_relations={n_relations}, max_depth=4)",
+                    "reranker sidecar shape (n_relations={}, max_depth={}) mismatches engine                      (n_relations={n_relations}, max_depth=4)",
                     rr.n_relations(),
                     rr.max_depth()
                 )));
             }
-            *engine.reranker.lock().unwrap() = rr;
+            Some(rr)
+        } else {
+            None
+        };
+        if let Some(dp) = dp {
+            *self.depth_profile.lock().unwrap() = dp;
         }
-        Ok(engine)
+        if let Some(rr) = rr {
+            *self.reranker.lock().unwrap() = rr;
+        }
+        Ok(())
     }
 
     pub fn graph(&self) -> &Graph { &self.graph }
@@ -836,6 +874,50 @@ mod tests {
             (1..=4).map(|k| e2.depth_profile.lock().unwrap().weights_for(k).as_slice().to_vec()).collect();
         assert_eq!(w_after, w_before, "depth-profile weights must survive save/load");
         assert_eq!(e2.reranker.lock().unwrap().snapshot(), rr_before, "reranker weights must survive save/load");
+
+        let _ = std::fs::remove_file(path);
+        let _ = std::fs::remove_file(format!("{path}.depthprofile"));
+        let _ = std::fs::remove_file(format!("{path}.reranker"));
+    }
+
+    #[test]
+    fn restore_learned_into_a_live_engine() {
+        let g = || {
+            let ea = (1u32, EdgeProps { attenuation: 0.0, relation: 0, is_portal: false });
+            let eb = (2u32, EdgeProps { attenuation: 0.0, relation: 1, is_portal: false });
+            Graph::from_adjacency(3, vec![vec![ea], vec![eb], vec![]], NodeProps::default()).unwrap()
+        };
+        let cfg = EngineConfig { depth_profile_learning: true, ..EngineConfig::default() };
+        let tcfg = TransitionConfig { rebuild_every_n: 0, ..TransitionConfig::default() };
+        let fresh = |names: Vec<String>| {
+            RgdbEngine::with_engine_config(g(), RelationVocab::with_names_uniform(names), tcfg, cfg.clone())
+        };
+        let ab = || vec!["A".to_string(), "B".to_string()];
+        let e = fresh(ab());
+        let p = PropagationParams { max_depth: 4, min_intensity: 0.0, depth_weights: None, schedule: None };
+        for _ in 0..20 {
+            let r = e.query(&[(0, 1.0)], None, Some(2), &p);
+            e.record_feedback(r.query_id, 1, 1.0).unwrap();
+        }
+        let path = "test_engine_restore_learned.transitions";
+        e.save(path).unwrap();
+        let weights = |e: &RgdbEngine| -> Vec<Vec<f32>> {
+            (1..=4).map(|k| e.depth_profile.lock().unwrap().weights_for(k).as_slice().to_vec()).collect()
+        };
+
+        let e2 = fresh(ab());
+        let pending = e2.query(&[(0, 1.0)], None, Some(2), &p).query_id;
+        assert_ne!(weights(&e2), weights(&e), "precondition: a fresh engine is cold");
+        e2.restore_learned(path).unwrap();
+        assert_eq!(weights(&e2), weights(&e));
+        assert_eq!(e2.counts_snapshot(), e.counts_snapshot());
+        assert_eq!(e2.matrix(), e.matrix());
+        assert!(e2.record_feedback(pending, 1, 1.0).is_err(), "contexts from before the restore are dropped");
+
+        let other = fresh(vec!["A".into(), "C".into()]);
+        let before = weights(&other);
+        assert!(matches!(other.restore_learned(path), Err(TransitionError::Corrupt(_))));
+        assert_eq!(weights(&other), before, "a refused restore changes nothing");
 
         let _ = std::fs::remove_file(path);
         let _ = std::fs::remove_file(format!("{path}.depthprofile"));
