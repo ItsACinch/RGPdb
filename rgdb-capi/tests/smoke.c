@@ -18,6 +18,8 @@ int main(void) {
     for (size_t i = 0; i < n; i++) reached2 |= out[i].node == 2;
     rgdb_scored_free(out, n);
     if (rgdb_engine_query(h, &seed, 1, &p, NULL, NULL) == 0) { fprintf(stderr, "NULL out accepted\n"); return 1; }
+    if (rgdb_engine_save(h, "/tmp/rgdb-smoke.transitions") != 0) { fprintf(stderr, "save: %s\n", rgdb_last_error()); return 1; }
+    if (rgdb_engine_restore(h, "/tmp/rgdb-smoke.transitions") != 0) { fprintf(stderr, "restore: %s\n", rgdb_last_error()); return 1; }
     rgdb_engine_free(h);
     if (!reached2) { fprintf(stderr, "node 2 not reached\n"); return 1; }
     printf("ok: %zu nodes reached\n", n);

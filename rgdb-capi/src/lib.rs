@@ -237,6 +237,45 @@ pub unsafe extern "C" fn rgdb_engine_feedback(h: *const RgdbHandle, query_id: u6
     })
 }
 
+/// `path` as a Rust string; errors name the argument.
+unsafe fn path_arg<'a>(path: *const c_char) -> Result<&'a str, String> {
+    if path.is_null() {
+        return Err("path is NULL".into());
+    }
+    CStr::from_ptr(path).to_str().map_err(|e| format!("path: {e}"))
+}
+
+/// Write the engine's learned state (relation transitions, per-hop depth weighting, reranker) to
+/// `path` and the `path.depthprofile` / `path.reranker` sidecars. The graph is not saved. Returns 0 on success.
+///
+/// # Safety
+/// `h` a live handle; `path` NUL-terminated UTF-8.
+#[no_mangle]
+pub unsafe extern "C" fn rgdb_engine_save(h: *const RgdbHandle, path: *const c_char) -> i32 {
+    guard(1, || {
+        let h = h.as_ref().ok_or("engine is NULL")?;
+        h.engine.save(path_arg(path)?).map_err(|e| format!("save: {e}"))?;
+        Ok(0)
+    })
+}
+
+/// Replace the engine's learned state with what `rgdb_engine_save` wrote to `path`. The saved
+/// relation names must equal the engine's, in order; the graph may differ (e.g. rebuilt from newer
+/// data). The relation similarity is rebuilt from the saved
+/// counts at once, as on load, rather than at the next `rebuild_every_n`. Feedback on queries made before the restore is refused afterwards. On failure the
+/// engine is unchanged. Returns 0 on success.
+///
+/// # Safety
+/// `h` a live handle; `path` NUL-terminated UTF-8.
+#[no_mangle]
+pub unsafe extern "C" fn rgdb_engine_restore(h: *const RgdbHandle, path: *const c_char) -> i32 {
+    guard(1, || {
+        let h = h.as_ref().ok_or("engine is NULL")?;
+        h.engine.restore_learned(path_arg(path)?).map_err(|e| format!("restore: {e}"))?;
+        Ok(0)
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 unsafe fn query(
     h: *const RgdbHandle,

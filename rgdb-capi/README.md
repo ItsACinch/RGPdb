@@ -70,5 +70,6 @@ signature or a struct layout changes. Adding a new function doesn't require a bu
 existing one does.
 
 What the C API covers today: building an engine from edges, propagation queries with depth weights,
-and a heap estimate. Feedback learning, relation schedules, save/load and RAG aren't exposed yet. Add
+a heap estimate, hinted queries with feedback learning, and saving/restoring the learned state into an
+engine built from edges (`rgdb_engine_save` / `rgdb_engine_restore`). Relation schedules and RAG aren't exposed yet. Add
 them here when an outside user needs them.
