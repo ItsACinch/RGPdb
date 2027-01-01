@@ -3,7 +3,7 @@
 use pyo3::prelude::*;
 use rgdb::graph::{Graph, NodeProps, EdgeProps, NodeId, RelationId};
 use rgdb::relation::RelationVocab;
-use rgdb::propagation::{propagate as rust_propagate, propagate_layered as rust_propagate_layered, PropagationParams};
+use rgdb::propagation::{explain as rust_explain, propagate as rust_propagate, propagate_layered as rust_propagate_layered, PropagationParams};
 use rgdb::engine::{RgdbEngine, QueryId, EngineConfig};
 use rgdb::transitions::TransitionConfig;
 use rgdb::depth_weights::DepthWeights;
@@ -165,6 +165,29 @@ impl PyEngine {
         };
         let r = self.inner.query(&seeds, query_relation, hop_hint, &params);
         Ok((r.ranked, r.query_id))
+    }
+
+    /// Why each target ranked: its strongest single path from a seed, under the engine's current
+    /// (learned) relation matrix. Returns `(target, seed, mass, [(relation, node), ..])` per reached target.
+    #[pyo3(signature = (seeds, targets, query_relation=None, max_depth=4, min_intensity=1e-6, depth_weights=None, schedule=None))]
+    fn explain(
+        &self,
+        seeds: Vec<(u32, f32)>,
+        targets: Vec<u32>,
+        query_relation: Option<u16>,
+        max_depth: usize,
+        min_intensity: f32,
+        depth_weights: Option<Vec<f32>>,
+        schedule: Option<Vec<u16>>,
+    ) -> PyResult<Vec<(u32, u32, f32, Vec<(u16, u32)>)>> {
+        let params = PropagationParams {
+            max_depth,
+            min_intensity,
+            depth_weights: to_depth_weights(depth_weights, max_depth)?,
+            schedule,
+        };
+        let paths = rust_explain(self.inner.graph(), &self.inner.vocab(), &seeds, query_relation, &params, &targets);
+        Ok(paths.into_iter().map(|p| (p.target, p.seed, p.mass, p.hops)).collect())
     }
 
     #[pyo3(signature = (query_id, target, signal=1.0))]
