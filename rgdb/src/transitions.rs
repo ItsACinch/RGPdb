@@ -48,6 +48,9 @@ pub struct TransitionStore {
     prior: Vec<f32>,  // n*n, row-major
     cfg: TransitionConfig,
     events_since_rebuild: u32,
+    /// false = rows are not divided by their largest off-diagonal: a configured prior reaches the
+    /// kernel as given (evidence adds `count / prior_strength`). Not persisted; the engine sets it.
+    scale_rows: bool,
 }
 
 impl TransitionStore {
@@ -66,7 +69,7 @@ impl TransitionStore {
             Some(p) => p,
             None => vec![1.0; expected],
         };
-        Ok(Self { names, counts: vec![0.0; expected], prior, cfg, events_since_rebuild: 0 })
+        Ok(Self { names, counts: vec![0.0; expected], prior, cfg, events_since_rebuild: 0, scale_rows: true })
     }
 
     pub fn len(&self) -> usize { self.names.len() }
@@ -76,6 +79,7 @@ impl TransitionStore {
     pub fn prior(&self) -> &[f32] { &self.prior }
     pub fn config(&self) -> TransitionConfig { self.cfg }
     pub fn events_since_rebuild(&self) -> u32 { self.events_since_rebuild }
+    pub fn set_scale_rows(&mut self, scale: bool) { self.scale_rows = scale; }
 
     /// Accumulate one feedback event's (already L1-normalized) credits.
     pub fn record(&mut self, credits: &[(RelationId, RelationId, f32)], signal: f32) {
@@ -108,6 +112,9 @@ impl TransitionStore {
                 if b != a {
                     rowmax = rowmax.max(blended(a, b));
                 }
+            }
+            if !self.scale_rows && k > 0.0 {
+                rowmax = k; // blended / k = prior + count / k
             }
             for b in 0..n {
                 m[a * n + b] = if b == a {
@@ -241,7 +248,7 @@ impl TransitionStore {
             decay: f.read_f32::<LittleEndian>()?,
             rebuild_every_n: f.read_u32::<LittleEndian>()?,
         };
-        Ok(Self { names, counts, prior, cfg, events_since_rebuild: 0 })
+        Ok(Self { names, counts, prior, cfg, events_since_rebuild: 0, scale_rows: true })
     }
 }
 

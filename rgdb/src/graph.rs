@@ -60,9 +60,79 @@ pub struct Graph {
     edge_props: Vec<EdgeProps>,
     /// Room assignment for each node (room_map[node_id] = room_id)
     room_map: Vec<RoomId>,
+    /// Re-emission classes (non-default; `None` = every node uses the shared vocabulary).
+    emission: Option<Emission>,
+}
+
+/// Re-emission: a node of class `c > 0` with a matrix set reads `matrices[c]` (row-major `k x k`,
+/// indexed `[relation arrived on][relation sent on]`) in place of the shared vocabulary's similarity.
+#[derive(Debug, Clone)]
+struct Emission {
+    class: Vec<u16>,
+    k: usize,
+    matrices: Vec<Option<Vec<f32>>>,
 }
 
 impl Graph {
+    /// Set a class per node (0 = default) and a `k x k` matrix for some classes (index = class id;
+    /// `None` or missing = that class uses the shared vocabulary). Values are used as given.
+    ///
+    /// # Errors
+    /// `InvalidSize` if `classes` is not one per node, a matrix is not `k*k`, or `k` does not cover
+    /// every relation id on an edge.
+    pub fn set_emission(
+        &mut self,
+        classes: Vec<u16>,
+        k: usize,
+        matrices: Vec<Option<Vec<f32>>>,
+    ) -> Result<(), GraphError> {
+        if classes.len() != self.num_nodes {
+            return Err(GraphError::InvalidSize(format!(
+                "classes length {} != num_nodes {}", classes.len(), self.num_nodes
+            )));
+        }
+        if let Some(bad) = matrices.iter().flatten().find(|m| m.len() != k * k) {
+            return Err(GraphError::InvalidSize(format!("class matrix has {} entries, expected {k}x{k}", bad.len())));
+        }
+        let graph_max = self.edge_props.iter().map(|e| e.relation as usize).max();
+        if let (Some(max), true) = (graph_max, matrices.iter().any(Option::is_some)) {
+            if max >= k {
+                return Err(GraphError::InvalidSize(format!("class matrices cover {k} relations, the graph uses id {max}")));
+            }
+        }
+        self.emission = Some(Emission { class: classes, k, matrices });
+        Ok(())
+    }
+
+    /// The matrix node `u` re-emits by and its side `k`, or `None` when `u` uses the shared vocabulary.
+    #[inline]
+    pub fn emission_matrix(&self, u: NodeId) -> Option<(&[f32], usize)> {
+        let e = self.emission.as_ref()?;
+        let c = *e.class.get(u as usize)? as usize;
+        if c == 0 {
+            return None;
+        }
+        e.matrices.get(c)?.as_deref().map(|m| (m, e.k))
+    }
+
+    /// Similarity node `u` applies between the relation light arrived on (`None` = a seed) and the
+    /// relation it leaves on: the node's class matrix if it has one, else the shared vocabulary.
+    #[inline]
+    pub fn hop_similarity(
+        &self,
+        vocab: &crate::relation::RelationVocab,
+        emission: Option<(&[f32], usize)>,
+        r_in: Option<RelationId>,
+        r_out: RelationId,
+    ) -> f32 {
+        match (r_in, emission) {
+            (None, _) => 1.0,
+            // a relation the class matrix does not cover (a query-only relation) reads the vocabulary
+            (Some(a), Some((m, k))) if (a as usize) < k && (r_out as usize) < k => m[a as usize * k + r_out as usize],
+            (Some(a), _) => vocab.similarity(a, r_out),
+        }
+    }
+
     /// Create an empty graph with a fixed number of nodes.
     ///
     /// # Errors
@@ -84,6 +154,7 @@ impl Graph {
             node_props: vec![NodeProps::default(); num_nodes],
             edge_props: Vec::new(),
             room_map: vec![0; num_nodes], // All nodes in room 0 by default
+            emission: None,
         })
     }
 
@@ -218,6 +289,7 @@ impl Graph {
             node_props,
             edge_props,
             room_map,
+            emission: None,
         };
         
         // Validate the constructed graph
@@ -284,6 +356,7 @@ impl Graph {
             node_props,
             edge_props,
             room_map: vec![0; num_nodes],
+            emission: None,
         };
 
         // Validate the constructed graph
@@ -346,6 +419,7 @@ impl Graph {
             node_props: vec![default_node_props; num_nodes],
             edge_props,
             room_map: vec![0; num_nodes],
+            emission: None,
         };
         graph.validate()?;
         Ok(graph)

@@ -36,12 +36,17 @@ fn vocab_from_matrix(names: Vec<String>, flat_similarity: Vec<f32>) -> PyResult<
 }
 
 #[pyfunction]
-#[pyo3(signature = (num_nodes, adjacency, node_reflections=None, node_refractions=None))]
+/// `node_classes` (one per node, 0 = default) with `class_matrices` (index = class id; flat
+/// `k*k` `[relation in][relation out]`, or None) turn on re-emission: a node of such a class reads
+/// its class's matrix in place of the vocabulary's similarity. See `Graph::set_emission`.
+#[pyo3(signature = (num_nodes, adjacency, node_reflections=None, node_refractions=None, node_classes=None, class_matrices=None))]
 fn build_graph(
     num_nodes: usize,
     adjacency: Vec<Vec<(u32, f32, u16)>>,
     node_reflections: Option<Vec<f32>>,
     node_refractions: Option<Vec<f32>>,
+    node_classes: Option<Vec<u16>>,
+    class_matrices: Option<Vec<Option<Vec<f32>>>>,
 ) -> PyResult<PyGraph> {
     let adj: Vec<Vec<(NodeId, EdgeProps)>> = adjacency
         .into_iter()
@@ -65,6 +70,12 @@ fn build_graph(
         if changed {
             let _ = graph.set_node_props(i as NodeId, p);
         }
+    }
+    if let Some(classes) = node_classes {
+        let matrices = class_matrices.unwrap_or_default();
+        let k = matrices.iter().flatten().next().map_or(0, |m| (m.len() as f64).sqrt().round() as usize);
+        graph.set_emission(classes, k, matrices)
+            .map_err(|e| pyo3::exceptions::PyValueError::new_err(format!("{e}")))?;
     }
     Ok(PyGraph { inner: graph })
 }
@@ -127,11 +138,11 @@ struct PyEngine { inner: RgdbEngine }
 #[pymethods]
 impl PyEngine {
     #[new]
-    #[pyo3(signature = (graph, vocab, prior_strength=10.0, floor=0.05, decay=1.0, rebuild_every_n=64, reranker_enabled=false))]
+    #[pyo3(signature = (graph, vocab, prior_strength=10.0, floor=0.05, decay=1.0, rebuild_every_n=64, reranker_enabled=false, scale_rows=true))]
     fn new(graph: &PyGraph, vocab: &PyVocab, prior_strength: f32, floor: f32, decay: f32,
-           rebuild_every_n: u32, reranker_enabled: bool) -> Self {
+           rebuild_every_n: u32, reranker_enabled: bool, scale_rows: bool) -> Self {
         let tcfg = TransitionConfig { prior_strength, floor, decay, rebuild_every_n };
-        let ecfg = EngineConfig { reranker_enabled, ..EngineConfig::default() };
+        let ecfg = EngineConfig { reranker_enabled, scale_rows, ..EngineConfig::default() };
         PyEngine {
             inner: RgdbEngine::with_engine_config(graph.inner.clone(), vocab.inner.clone(), tcfg, ecfg),
         }

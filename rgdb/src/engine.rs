@@ -58,6 +58,10 @@ pub struct EngineConfig {
     /// (see docs/superpowers/specs/2026-07-11-feedback-learned-ranking-design.md); it is
     /// kept as an inert seam for a future query-conditioned extension. Default false.
     pub reranker_enabled: bool,
+    /// true (default): each row of the similarity matrix is divided by its largest off-diagonal
+    /// value, so a flat prior reaches the kernel as all ones. false: a configured prior is used as
+    /// given and evidence adds `count / prior_strength` (see `TransitionStore::set_scale_rows`).
+    pub scale_rows: bool,
 }
 
 impl Default for EngineConfig {
@@ -68,6 +72,7 @@ impl Default for EngineConfig {
             default_depth_weights: DepthWeights::uniform(4),
             depth_profile_learning: false,
             reranker_enabled: false,
+            scale_rows: true,
         }
     }
 }
@@ -119,12 +124,13 @@ impl RgdbEngine {
         cfg: TransitionConfig,
         engine_cfg: EngineConfig,
     ) -> Self {
-        let store = TransitionStore::new(
+        let mut store = TransitionStore::new(
             vocab_prior.names().to_vec(),
             Some(vocab_prior.matrix().to_vec()),
             cfg,
         )
         .expect("prior came from a RelationVocab, so its shape is n*n");
+        store.set_scale_rows(engine_cfg.scale_rows);
         let initial = store.derive_vocab();
         Self::assemble(graph, store, initial, engine_cfg)
     }
@@ -169,7 +175,8 @@ impl RgdbEngine {
         path: &str,
         engine_cfg: EngineConfig,
     ) -> Result<Self, TransitionError> {
-        let store = TransitionStore::load(path)?;
+        let mut store = TransitionStore::load(path)?;
+        store.set_scale_rows(engine_cfg.scale_rows);
         // Only enforce coverage when the graph actually uses relations. An edgeless
         // graph vacuously satisfies any vocabulary, including an empty one.
         if let Some(graph_max) = graph.edge_props().iter().map(|e| e.relation as usize).max() {
@@ -189,7 +196,8 @@ impl RgdbEngine {
     /// feedback on queries made before the restore is refused.
     /// Lets a caller that builds its graph itself (the C ABI) resume a trained engine.
     pub fn restore_learned(&self, path: &str) -> Result<(), TransitionError> {
-        let store = TransitionStore::load(path)?;
+        let mut store = TransitionStore::load(path)?;
+        store.set_scale_rows(self.engine_cfg.scale_rows);
         if store.names() != self.vocab().names() {
             return Err(TransitionError::Corrupt(format!(
                 "saved relations ({}) differ from the engine's ({})",
@@ -629,6 +637,7 @@ mod tests {
                 default_depth_weights: DepthWeights::uniform(4),
                 depth_profile_learning: false,
                 reranker_enabled: false,
+                scale_rows: true,
             },
         );
         let r = e.query(&[(0, 1.0)], Some(0), None, &params());
@@ -714,6 +723,7 @@ mod tests {
                 default_depth_weights: DepthWeights::terminal(4, 2).unwrap(),
                 depth_profile_learning: false,
                 reranker_enabled: false,
+                scale_rows: true,
             },
         );
         // Caller passes None -> engine applies its terminal(2) default (max_depth 4 matches).
@@ -1056,5 +1066,29 @@ mod tests {
         // a second round still runs cleanly
         let r2 = e.query(&[(0, 1.0)], Some(0), None, &p);
         assert!(!r2.ranked.is_empty());
+    }
+
+    #[test]
+    fn unscaled_rows_deliver_the_configured_prior() {
+        let prior = || RelationVocab::new(vec!["a".into(), "b".into()], vec![1.0, 0.3, 0.6, 1.0]).unwrap();
+        let graph = || {
+            let ea = (1u32, EdgeProps { attenuation: 0.0, relation: 0, is_portal: false });
+            let eb = (2u32, EdgeProps { attenuation: 0.0, relation: 1, is_portal: false });
+            Graph::from_adjacency(3, vec![vec![ea], vec![eb], vec![]], NodeProps::default()).unwrap()
+        };
+        let tcfg = TransitionConfig { rebuild_every_n: 0, ..TransitionConfig::default() };
+        // default: each row divided by its largest off-diagonal, so both become 1.0
+        let scaled = RgdbEngine::new(graph(), prior(), tcfg);
+        assert_eq!(scaled.matrix(), vec![1.0, 1.0, 1.0, 1.0]);
+        let cfg = EngineConfig { scale_rows: false, ..EngineConfig::default() };
+        let e = RgdbEngine::with_engine_config(graph(), prior(), tcfg, cfg);
+        assert_eq!(e.matrix(), vec![1.0, 0.3, 0.6, 1.0]);
+        // evidence for a -> b adds count / prior_strength; refresh keeps the switch
+        let p = PropagationParams { max_depth: 2, min_intensity: 1e-9, depth_weights: None, schedule: None };
+        let q = e.query(&[(0, 1.0)], Some(0), None, &p);
+        e.record_feedback(q.query_id, 2, 1.0).unwrap();
+        e.refresh();
+        let m = e.matrix();
+        assert!(m[1] > 0.3 && m[1] <= 1.0 && m[2] == 0.6, "{m:?}");
     }
 }

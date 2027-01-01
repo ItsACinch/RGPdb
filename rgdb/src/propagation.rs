@@ -106,6 +106,7 @@ pub fn propagate_single(
                 continue;
             }
             let rix = props.refraction_index;
+            let emission = graph.emission_matrix(u);
 
             let denom = *denom_cache.entry(u).or_insert_with(|| {
                 let mut s = 0.0f32;
@@ -129,10 +130,7 @@ pub fn propagate_single(
                         if ep.relation == s[depth] { 1.0 } else { SCHEDULE_FLOOR }
                     }
                     _ => {
-                        let sim = match r_in {
-                            Some(a) => vocab.similarity(a, ep.relation),
-                            None => 1.0,
-                        };
+                        let sim = graph.hop_similarity(vocab, emission, r_in, ep.relation);
                         if rix == 1.0 { sim } else { sim.powf(rix) }
                     }
                 };
@@ -203,6 +201,7 @@ fn propagate_single_layered(
                 continue;
             }
             let rix = props.refraction_index;
+            let emission = graph.emission_matrix(u);
             let denom = *denom_cache.entry(u).or_insert_with(|| {
                 let mut s = 0.0f32;
                 for (_v, ep) in graph.neighbors(u) {
@@ -224,10 +223,7 @@ fn propagate_single_layered(
                         if ep.relation == s[depth] { 1.0 } else { SCHEDULE_FLOOR }
                     }
                     _ => {
-                        let sim = match r_in {
-                            Some(a) => vocab.similarity(a, ep.relation),
-                            None => 1.0,
-                        };
+                        let sim = graph.hop_similarity(vocab, emission, r_in, ep.relation);
                         if rix == 1.0 { sim } else { sim.powf(rix) }
                     }
                 };
@@ -661,5 +657,51 @@ mod tests {
                 assert!((x - y).abs() < 1e-6, "node {node}: {x} vs {y}");
             }
         }
+    }
+
+    // 0 -(A)-> 1 -(B)-> 2 and 0 -(A)-> 3 -(B)-> 4: two identical arms.
+    fn two_arms() -> Graph {
+        let e = |dst, relation| (dst, EdgeProps { attenuation: 0.0, relation, is_portal: false });
+        let adj = vec![vec![e(1, 0), e(3, 0)], vec![e(2, 1)], vec![], vec![e(4, 1)], vec![]];
+        Graph::from_adjacency(5, adj, NodeProps::default()).unwrap()
+    }
+
+    #[test]
+    fn emission_off_or_default_class_is_identical() {
+        let vocab = RelationVocab::new(vec!["a".into(), "b".into()], vec![1.0, 0.6, 0.6, 1.0]).unwrap();
+        let p = PropagationParams { max_depth: 2, min_intensity: 1e-9, depth_weights: None, schedule: None };
+        let base = propagate_single(&two_arms(), &vocab, 0, 1.0, None, &p);
+        // every node in class 0, and a class with no matrix: both read the shared vocabulary
+        for (classes, matrices) in [(vec![0u16; 5], vec![None, Some(vec![0.0; 4])]), (vec![1u16; 5], vec![None, None])] {
+            let mut g = two_arms();
+            g.set_emission(classes, 2, matrices).unwrap();
+            assert_eq!(propagate_single(&g, &vocab, 0, 1.0, None, &p), base);
+            assert_eq!(propagate_single_layered(&g, &vocab, 0, 1.0, None, &p).0,
+                       propagate_single_layered(&two_arms(), &vocab, 0, 1.0, None, &p).0);
+        }
+    }
+
+    #[test]
+    fn class_matrix_changes_only_hops_through_its_nodes() {
+        let vocab = RelationVocab::uniform(2);
+        let p = PropagationParams { max_depth: 2, min_intensity: 1e-9, depth_weights: None, schedule: None };
+        let base = propagate_single(&two_arms(), &vocab, 0, 1.0, None, &p);
+        let mut g = two_arms();
+        // node 1 re-emits A as B at a quarter strength; node 3 stays in the default class
+        g.set_emission(vec![0, 1, 0, 0, 0], 2, vec![None, Some(vec![1.0, 0.25, 1.0, 1.0])]).unwrap();
+        let t = propagate_single(&g, &vocab, 0, 1.0, None, &p);
+        assert!((t[&2] - 0.25 * base[&2]).abs() < 1e-7, "through the class node: {} vs {}", t[&2], base[&2]);
+        assert_eq!(t[&4], base[&4]);
+        assert_eq!(t[&1], base[&1]); // the hop INTO the class node is the seed's, not the class's
+        let l = propagate_single_layered(&g, &vocab, 0, 1.0, None, &p);
+        assert!((l.0[&2][2] - t[&2]).abs() < 1e-7);
+    }
+
+    #[test]
+    fn emission_rejects_bad_shapes() {
+        let mut g = two_arms();
+        assert!(g.set_emission(vec![0; 4], 2, vec![]).is_err()); // not one class per node
+        assert!(g.set_emission(vec![0; 5], 2, vec![None, Some(vec![1.0; 3])]).is_err()); // not k*k
+        assert!(g.set_emission(vec![0; 5], 1, vec![None, Some(vec![1.0; 1])]).is_err()); // relation 1 not covered
     }
 }

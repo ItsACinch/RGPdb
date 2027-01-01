@@ -41,10 +41,7 @@ fn hop_weight(
         return 0.0;
     }
     let p = base / denom;
-    let sim = match r_in {
-        Some(a) => vocab.similarity(a, r_out),
-        None => 1.0,
-    };
+    let sim = graph.hop_similarity(vocab, graph.emission_matrix(u), r_in, r_out);
     let sim_term = if props.refraction_index == 1.0 { sim } else { sim.powf(props.refraction_index) };
     props.reflection * p * sim_term
 }
