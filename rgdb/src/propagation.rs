@@ -301,6 +301,133 @@ pub fn propagate_layered(
     LayeredResult { per_depth, dominant_incoming }
 }
 
+/// What a reached node sends back, as one number per wavelength. A channel is the relation of the edge the
+/// mass arrived on, or (`by_first_hop`) the relation of the walk's first hop, carried along: the wavelength the
+/// source emitted. `None` is the seed's own mass.
+pub type Channel = Option<RelationId>;
+
+/// One seed's walk, as `propagate_single`, with each node's total kept per channel. The frontier and the pruning
+/// are the ones `propagate_single` uses, so a node's channels sum to its scalar score. For first-hop channels
+/// each frontier entry also carries how its mass splits by first hop (transmission is linear in mass).
+fn propagate_single_channels(
+    graph: &Graph,
+    vocab: &RelationVocab,
+    seed: NodeId,
+    initial_mass: f32,
+    query_relation: Option<RelationId>,
+    params: &PropagationParams,
+    by_first_hop: bool,
+) -> HashMap<NodeId, HashMap<Channel, f32>> {
+    let mut out: HashMap<NodeId, HashMap<Channel, f32>> = HashMap::new();
+    if (seed as usize) >= graph.num_nodes() || initial_mass < params.min_intensity {
+        return out;
+    }
+    let dw = params.depth_weights.as_ref().map(|w| w.as_slice());
+    let weight_at = |depth: usize| -> f32 { dw.map_or(1.0, |c| c[depth]) };
+    fn add(split: &mut Vec<(RelationId, f32)>, r: RelationId, m: f32) {
+        match split.iter_mut().find(|(x, _)| *x == r) {
+            Some(e) => e.1 += m,
+            None => split.push((r, m)),
+        }
+    }
+
+    *out.entry(seed).or_default().entry(None).or_insert(0.0) += weight_at(0) * initial_mass;
+    let mut frontier: HashMap<FrontierKey, (f32, Vec<(RelationId, f32)>)> = HashMap::new();
+    frontier.insert((seed, query_relation), (initial_mass, Vec::new()));
+    let mut denom_cache: HashMap<NodeId, f32> = HashMap::new();
+
+    for depth in 0..params.max_depth {
+        if frontier.is_empty() {
+            break;
+        }
+        let mut next: HashMap<FrontierKey, (f32, Vec<(RelationId, f32)>)> = HashMap::new();
+        for (&(u, r_in), (mass, split)) in frontier.iter() {
+            let mass = *mass;
+            if mass < params.min_intensity {
+                continue;
+            }
+            let props = graph.node_props()[u as usize];
+            let refl = props.reflection;
+            if refl <= 0.0 {
+                continue;
+            }
+            let rix = props.refraction_index;
+            let denom = *denom_cache.entry(u).or_insert_with(|| {
+                graph.neighbors(u).map(|(_v, ep)| (1.0 - ep.attenuation).max(0.0)).sum()
+            });
+            if denom <= 0.0 {
+                continue;
+            }
+            for (v, ep) in graph.neighbors(u) {
+                let base = (1.0 - ep.attenuation).max(0.0);
+                if base <= 0.0 {
+                    continue;
+                }
+                let sim_term = match params.schedule.as_deref() {
+                    Some(s) if depth < s.len() => {
+                        if ep.relation == s[depth] { 1.0 } else { SCHEDULE_FLOOR }
+                    }
+                    _ => {
+                        let sim = match r_in {
+                            Some(a) => vocab.similarity(a, ep.relation),
+                            None => 1.0,
+                        };
+                        if rix == 1.0 { sim } else { sim.powf(rix) }
+                    }
+                };
+                let transmitted = mass * refl * (base / denom) * sim_term;
+                if transmitted < params.min_intensity {
+                    continue;
+                }
+                let w = weight_at(depth + 1);
+                let node = out.entry(v).or_default();
+                let slot = next.entry((v, Some(ep.relation))).or_insert_with(|| (0.0, Vec::new()));
+                slot.0 += transmitted;
+                if !by_first_hop {
+                    *node.entry(Some(ep.relation)).or_insert(0.0) += w * transmitted;
+                } else if depth == 0 {
+                    *node.entry(Some(ep.relation)).or_insert(0.0) += w * transmitted;
+                    add(&mut slot.1, ep.relation, transmitted);
+                } else {
+                    let k = transmitted / mass;
+                    for &(first, m) in split {
+                        *node.entry(Some(first)).or_insert(0.0) += w * m * k;
+                        add(&mut slot.1, first, m * k);
+                    }
+                }
+            }
+        }
+        frontier = next;
+    }
+    out
+}
+
+/// Multi-seed `propagate_single_channels`, summed over seeds (linear, as `propagate`).
+pub fn propagate_channels(
+    graph: &Graph,
+    vocab: &RelationVocab,
+    seeds: &[(NodeId, f32)],
+    query_relation: Option<RelationId>,
+    params: &PropagationParams,
+    by_first_hop: bool,
+) -> HashMap<NodeId, HashMap<Channel, f32>> {
+    let one = |&(seed, mass): &(NodeId, f32)| {
+        propagate_single_channels(graph, vocab, seed, mass, query_relation, params, by_first_hop)
+    };
+    if seeds.len() <= 1 {
+        return seeds.first().map(one).unwrap_or_default();
+    }
+    seeds.par_iter().map(one).reduce(HashMap::new, |mut acc, part| {
+        for (node, ch) in part {
+            let e = acc.entry(node).or_default();
+            for (c, m) in ch {
+                *e.entry(c).or_insert(0.0) += m;
+            }
+        }
+        acc
+    })
+}
+
 /// Convert intensity to a "light distance": d = -log(I + eps).
 pub fn intensity_to_distance(intensities: &[f32], eps: f32) -> Vec<f32> {
     intensities
@@ -661,5 +788,42 @@ mod tests {
                 assert!((x - y).abs() < 1e-6, "node {node}: {x} vs {y}");
             }
         }
+    }
+
+    /// Two relations into one node and a second hop: channels sum to the scalar walk, by arrival and by first hop.
+    #[test]
+    fn channels_sum_to_the_scalar_score() {
+        let e = |dst, relation, attenuation| (dst, EdgeProps { attenuation, relation, is_portal: false });
+        // 0 -r0-> 1, 0 -r1-> 2, 1 -r2-> 3, 2 -r2-> 3, 2 -r0-> 1, 3 -r1-> 0
+        let adj = vec![
+            vec![e(1, 0, 0.0), e(2, 1, 0.3)],
+            vec![e(3, 2, 0.0)],
+            vec![e(3, 2, 0.0), e(1, 0, 0.5)],
+            vec![e(0, 1, 0.0)],
+        ];
+        let g = Graph::from_adjacency(4, adj, NodeProps::default()).unwrap();
+        let sim = vec![1.0, 0.4, 0.7, 0.4, 1.0, 0.2, 0.7, 0.2, 1.0];
+        let vocab = RelationVocab::new(vec!["a".into(), "b".into(), "c".into()], sim).unwrap();
+        let params = PropagationParams {
+            max_depth: 3,
+            min_intensity: 1e-6,
+            depth_weights: Some(DepthWeights::from_vec(vec![0.25, 1.0, 0.5, 2.0], 3).unwrap()),
+            schedule: None,
+        };
+        let seeds = [(0u32, 0.6f32), (2u32, 0.4f32)];
+        let scalar = propagate(&g, &vocab, &seeds, None, &params);
+        for by_first_hop in [false, true] {
+            let ch = propagate_channels(&g, &vocab, &seeds, None, &params, by_first_hop);
+            assert_eq!(ch.len(), scalar.len());
+            for (node, total) in &scalar {
+                let sum: f32 = ch[node].values().sum();
+                assert!((sum - total).abs() < 1e-6, "node {node}: {sum} vs {total} (first hop: {by_first_hop})");
+            }
+        }
+        // node 3 is reached only over relation 2, but the walks that reach it started over relations 0, 1 and 2
+        let arrival = propagate_channels(&g, &vocab, &seeds, None, &params, false);
+        let first = propagate_channels(&g, &vocab, &seeds, None, &params, true);
+        assert_eq!(arrival[&3].keys().filter(|c| c.is_some()).count(), 1);
+        assert_eq!(first[&3].len(), 3);
     }
 }

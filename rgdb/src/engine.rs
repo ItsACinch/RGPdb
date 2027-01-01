@@ -13,7 +13,7 @@ use crate::credit::credit;
 use crate::depth_profile::{DepthProfileConfig, DepthProfileStore};
 use crate::depth_weights::DepthWeights;
 use crate::graph::{Graph, NodeId, RelationId};
-use crate::propagation::{propagate_layered, LayeredResult, PropagationParams};
+use crate::propagation::{propagate_channels, propagate_layered, Channel, LayeredResult, PropagationParams};
 use crate::relation::RelationVocab;
 use crate::reranker::{Reranker, RerankerConfig};
 use crate::transitions::{TransitionConfig, TransitionError, TransitionStore};
@@ -270,6 +270,28 @@ impl RgdbEngine {
         params: &PropagationParams,
     ) -> QueryResult {
         self.query_classed(seeds, query_relation, hop_hint, None, params)
+    }
+
+    /// As `query` with no hop hint, each node's score split by channel (see `propagate_channels`): one number per
+    /// wavelength, so a caller can weight wavelengths per question after one walk. Not registered for feedback.
+    pub fn query_channels(
+        &self,
+        seeds: &[(NodeId, f32)],
+        query_relation: Option<RelationId>,
+        params: &PropagationParams,
+        by_first_hop: bool,
+    ) -> Vec<(NodeId, Vec<(Channel, f32)>)> {
+        let resolved = if params.depth_weights.is_none()
+            && self.engine_cfg.default_depth_weights.as_slice().len() == params.max_depth + 1
+        {
+            PropagationParams { depth_weights: Some(self.engine_cfg.default_depth_weights.clone()), ..params.clone() }
+        } else {
+            params.clone()
+        };
+        propagate_channels(&self.graph, &self.vocab.load_full(), seeds, query_relation, &resolved, by_first_hop)
+            .into_iter()
+            .map(|(node, ch)| (node, ch.into_iter().collect()))
+            .collect()
     }
 
     /// As `query`, with a depth-profile class: the hop hint resolves through the weighting learned for

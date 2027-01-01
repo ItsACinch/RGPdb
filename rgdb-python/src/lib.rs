@@ -167,6 +167,33 @@ impl PyEngine {
         Ok((r.ranked, r.query_id))
     }
 
+    /// As `query`, each node's score split by channel: `[(node, [(relation, mass), ...])]`, relation -1 = the
+    /// seed's own mass. Channel = relation of the arriving edge, or of the walk's first hop (`first_hop`).
+    #[pyo3(signature = (seeds, query_relation=None, max_depth=4, min_intensity=1e-3, depth_weights=None, schedule=None, first_hop=false))]
+    fn query_channels(
+        &self,
+        seeds: Vec<(u32, f32)>,
+        query_relation: Option<u16>,
+        max_depth: usize,
+        min_intensity: f32,
+        depth_weights: Option<Vec<f32>>,
+        schedule: Option<Vec<u16>>,
+        first_hop: bool,
+    ) -> PyResult<Vec<(u32, Vec<(i32, f32)>)>> {
+        let params = PropagationParams {
+            max_depth,
+            min_intensity,
+            depth_weights: to_depth_weights(depth_weights, max_depth)?,
+            schedule,
+        };
+        Ok(self
+            .inner
+            .query_channels(&seeds, query_relation, &params, first_hop)
+            .into_iter()
+            .map(|(n, ch)| (n, ch.into_iter().map(|(c, m)| (c.map_or(-1, |r| r as i32), m)).collect()))
+            .collect())
+    }
+
     #[pyo3(signature = (query_id, target, signal=1.0))]
     fn record_feedback(&self, query_id: u64, target: u32, signal: f32) -> PyResult<()> {
         self.inner
