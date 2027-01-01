@@ -14,7 +14,7 @@ use rgdb_core::propagation::PropagationParams;
 use rgdb_core::relation::RelationVocab;
 use rgdb_core::transitions::TransitionConfig;
 
-pub const RGDB_ABI_VERSION: u32 = 1;
+pub const RGDB_ABI_VERSION: u32 = 2;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -50,6 +50,8 @@ pub struct RgdbQueryParams {
     /// NULL / 0 = uniform. Otherwise exactly `max_depth + 1` weights.
     pub depth_weights: *const f32,
     pub n_depth_weights: usize,
+    /// Non-zero: ignore transparent nodes for this query (`rgdb_engine_set_transparency`).
+    pub opaque: u8,
 }
 
 /// Opaque to C.
@@ -176,6 +178,29 @@ pub unsafe extern "C" fn rgdb_engine_free(h: *mut RgdbHandle) {
     if !h.is_null() {
         drop(Box::from_raw(h));
     }
+}
+
+/// Make nodes transparent: node `i` keeps the share `1 - transparency[i]` of the light that reaches it
+/// and hands the rest straight on to its neighbours within the same hop, so a fully transparent node
+/// costs no hop and is never an answer (a link row between two things that matter, for example).
+/// `n` must be the engine's node count; values are clamped to [0,1]; all zeros (or `n` 0) clears it.
+/// A query with `opaque` set ignores it. Returns 0 on success.
+///
+/// # Safety
+/// `h` is a live handle that no other thread is using (call this before sharing it);
+/// `transparency` valid for `n`.
+#[no_mangle]
+pub unsafe extern "C" fn rgdb_engine_set_transparency(h: *mut RgdbHandle, transparency: *const f32, n: usize) -> i32 {
+    guard(1, || {
+        let h = h.as_mut().ok_or("engine is NULL")?;
+        let nodes = h.engine.graph().num_nodes();
+        let t = if n == 0 { vec![0.0; nodes] } else { slice(transparency, n, "transparency")?.to_vec() };
+        let was = h.engine.graph().has_transparency();
+        h.engine.graph_mut().set_transparency(t).map_err(|e| format!("transparency: {e}"))?;
+        let now = h.engine.graph().has_transparency();
+        h.heap_bytes = h.heap_bytes + if now { nodes * 4 } else { 0 } - if was { nodes * 4 } else { 0 };
+        Ok(0)
+    })
 }
 
 /// Estimated heap owned by the engine's graph, in bytes.
@@ -335,7 +360,7 @@ unsafe fn query(
     } else {
         Some(DepthWeights::from_vec(dw.to_vec(), max_depth).map_err(|e| format!("depth_weights: {e}"))?)
     };
-    let params = PropagationParams { max_depth, min_intensity: p.min_intensity, depth_weights, schedule: None };
+    let params = PropagationParams { max_depth, min_intensity: p.min_intensity, depth_weights, schedule: None, opaque: p.opaque != 0 };
     let res = h.engine.query_classed(&seeds, None, hop_hint, profile_class, &params);
     let ranked: Box<[RgdbScored]> = res.ranked.into_iter().map(|(node, score)| RgdbScored { node, score }).collect();
     *out_len = ranked.len();

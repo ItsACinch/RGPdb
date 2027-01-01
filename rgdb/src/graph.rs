@@ -60,6 +60,10 @@ pub struct Graph {
     edge_props: Vec<EdgeProps>,
     /// Room assignment for each node (room_map[node_id] = room_id)
     room_map: Vec<RoomId>,
+    /// Per-node transparency in [0,1]: the share of arriving light that passes on to the node's neighbours
+    /// within the same hop instead of stopping there. Empty = no node is transparent (the default; the kernel
+    /// then runs exactly as before and the graph carries no extra bytes).
+    transparency: Vec<f32>,
 }
 
 impl Graph {
@@ -84,6 +88,7 @@ impl Graph {
             node_props: vec![NodeProps::default(); num_nodes],
             edge_props: Vec::new(),
             room_map: vec![0; num_nodes], // All nodes in room 0 by default
+            transparency: Vec::new(),
         })
     }
 
@@ -137,6 +142,36 @@ impl Graph {
             return Err(GraphError::InvalidNodeId(u, self.num_nodes));
         }
         self.node_props[idx] = props;
+        Ok(())
+    }
+
+    /// Transparency of `u` (0.0 when none was set).
+    #[inline]
+    pub fn transparency(&self, u: NodeId) -> f32 {
+        self.transparency.get(u as usize).copied().unwrap_or(0.0)
+    }
+
+    /// True when at least one node may be transparent.
+    #[inline]
+    pub fn has_transparency(&self) -> bool {
+        !self.transparency.is_empty()
+    }
+
+    /// Set every node's transparency (values are clamped to [0,1]; all zeros clears it).
+    ///
+    /// # Errors
+    /// Returns `GraphError::InvalidSize` if the length is not `num_nodes`.
+    pub fn set_transparency(&mut self, t: Vec<f32>) -> Result<(), GraphError> {
+        if t.len() != self.num_nodes {
+            return Err(GraphError::InvalidSize(format!(
+                "transparency length {} != num_nodes {}", t.len(), self.num_nodes
+            )));
+        }
+        self.transparency = if t.iter().any(|&x| x > 0.0) {
+            t.into_iter().map(|x| if x.is_nan() { 0.0 } else { x.clamp(0.0, 1.0) }).collect()
+        } else {
+            Vec::new()
+        };
         Ok(())
     }
 
@@ -218,6 +253,7 @@ impl Graph {
             node_props,
             edge_props,
             room_map,
+            transparency: Vec::new(),
         };
         
         // Validate the constructed graph
@@ -284,6 +320,7 @@ impl Graph {
             node_props,
             edge_props,
             room_map: vec![0; num_nodes],
+            transparency: Vec::new(),
         };
 
         // Validate the constructed graph
@@ -346,6 +383,7 @@ impl Graph {
             node_props: vec![default_node_props; num_nodes],
             edge_props,
             room_map: vec![0; num_nodes],
+            transparency: Vec::new(),
         };
         graph.validate()?;
         Ok(graph)

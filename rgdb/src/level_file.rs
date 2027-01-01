@@ -1,4 +1,6 @@
-//! Level file format v2: header, nodes, CSR edges, room map, rooms, relation vocab.
+//! Level file format v2: header, nodes, CSR edges, room map, rooms, relation vocab, then (only when
+//! the graph has transparent nodes) one f32 transparency per node. A file that ends after the vocab
+//! has none, so files written before transparency existed still load.
 
 use crate::graph::{Graph, NodeProps, EdgeProps, RelationId};
 use crate::rooms::RoomCollection;
@@ -113,6 +115,11 @@ pub fn write_level_file(
             file.write_all(&vocab.similarity(a as RelationId, b as RelationId).to_le_bytes())?;
         }
     }
+    if graph.has_transparency() {
+        for u in 0..graph.num_nodes() {
+            file.write_all(&graph.transparency(u as u32).to_le_bytes())?;
+        }
+    }
     Ok(())
 }
 
@@ -164,7 +171,7 @@ pub fn read_level_file_mmap(
     for _ in 0..room_map_len {
         room_map.push(cur.read_u32::<LittleEndian>()?);
     }
-    let graph = Graph::from_csr(num_nodes, row_ptr, col_idx, node_props, edge_props, room_map)
+    let mut graph = Graph::from_csr(num_nodes, row_ptr, col_idx, node_props, edge_props, room_map)
         .map_err(|e| LevelFileError::StructureMismatch(format!("{e}")))?;
 
     let num_rooms = cur.read_u32::<LittleEndian>()? as usize;
@@ -196,6 +203,14 @@ pub fn read_level_file_mmap(
     }
     let vocab = RelationVocab::new(names, sim)
         .map_err(|e| LevelFileError::StructureMismatch(format!("{e}")))?;
+
+    if !cur.is_empty() {
+        let mut t = Vec::with_capacity(num_nodes);
+        for _ in 0..num_nodes {
+            t.push(cur.read_f32::<LittleEndian>()?);
+        }
+        graph.set_transparency(t).map_err(|e| LevelFileError::StructureMismatch(format!("{e}")))?;
+    }
 
     Ok((graph, rooms, vocab))
 }
@@ -235,6 +250,24 @@ mod tests {
         assert_eq!(v2.id_of("causes"), Some(1));
         assert!((v2.similarity(0, 1) - 0.3).abs() < 1e-6);
 
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn roundtrip_transparency() {
+        let mut graph = Graph::new(3).unwrap();
+        let rooms = RoomCollection::from_room_map(graph.room_map());
+        let vocab = RelationVocab::uniform(1);
+        let path = "test_level_v2_transparency.rgdb";
+        write_level_file(&graph, &rooms, &vocab, path).unwrap();
+        let plain = fs::metadata(path).unwrap().len();
+        assert!(!read_level_file_mmap(path).unwrap().0.has_transparency());
+
+        graph.set_transparency(vec![0.0, 1.0, 0.25]).unwrap();
+        write_level_file(&graph, &rooms, &vocab, path).unwrap();
+        assert_eq!(fs::metadata(path).unwrap().len(), plain + 12, "four bytes a node, only when used");
+        let g2 = read_level_file_mmap(path).unwrap().0;
+        assert_eq!((g2.transparency(0), g2.transparency(1), g2.transparency(2)), (0.0, 1.0, 0.25));
         let _ = fs::remove_file(path);
     }
 

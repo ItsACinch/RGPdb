@@ -26,17 +26,74 @@ pub struct PropagationParams {
     /// `Some`, a scheduled hop scores 1.0 for a matching edge relation else
     /// `SCHEDULE_FLOOR`, REPLACING vocab similarity; hops past its end use the vocab.
     pub schedule: Option<Vec<RelationId>>,
+    /// Treat every node as opaque for this query: ignore `Graph::transparency`. For a question
+    /// whose answers are the transparent nodes themselves (they keep nothing otherwise).
+    pub opaque: bool,
 }
 
 impl Default for PropagationParams {
     fn default() -> Self {
-        Self { max_depth: 4, min_intensity: 1e-3, depth_weights: None, schedule: None }
+        Self { max_depth: 4, min_intensity: 1e-3, depth_weights: None, schedule: None, opaque: false }
     }
 }
 
 /// Frontier key: a node reached via an incoming relation (None on the first
 /// hop of an untyped query).
 type FrontierKey = (NodeId, Option<RelationId>);
+
+/// A transparent node hands light on at most this many times in a row; the next transparent node in
+/// the chain then keeps what arrives, as an opaque node would. Bounds chains and cycles of transparent nodes.
+pub const MAX_PASSTHROUGH: usize = 2;
+
+/// Transparent nodes (`Graph::transparency`). `arrivals` is the mass that reached each (node, incoming
+/// relation) in one hop. A node with transparency `t` keeps the share `1 - t` (`keep` is called with it:
+/// that share scores at this hop's depth and walks on next hop as usual) and hands the share `t` on to
+/// its neighbours at the SAME depth: the passthrough costs no hop. On the way through, the node's edge
+/// shares and refraction (similarity of the relation in to the relation out) apply as on a normal hop;
+/// its reflection is not charged, because a transparent node is not a stop, and a schedule is not
+/// consulted, because no hop is consumed. Mass below `min_intensity` is dropped, as everywhere.
+fn pass_through(
+    graph: &Graph,
+    vocab: &RelationVocab,
+    denom_cache: &mut HashMap<NodeId, f32>,
+    mut arrivals: HashMap<(NodeId, RelationId), f32>,
+    min_intensity: f32,
+    mut keep: impl FnMut(NodeId, RelationId, f32),
+) {
+    for pass in 0..=MAX_PASSTHROUGH {
+        let mut through: HashMap<(NodeId, RelationId), f32> = HashMap::new();
+        for ((v, rel), mass) in arrivals.drain() {
+            let t = if pass < MAX_PASSTHROUGH { graph.transparency(v) } else { 0.0 };
+            if t < 1.0 {
+                keep(v, rel, mass * (1.0 - t));
+            }
+            let on = mass * t;
+            if on <= 0.0 || on < min_intensity {
+                continue;
+            }
+            let denom = *denom_cache.entry(v).or_insert_with(|| {
+                graph.neighbors(v).map(|(_, ep)| (1.0 - ep.attenuation).max(0.0)).sum()
+            });
+            if denom <= 0.0 {
+                continue;
+            }
+            let rix = graph.node_props()[v as usize].refraction_index;
+            for (x, ep) in graph.neighbors(v) {
+                let base = (1.0 - ep.attenuation).max(0.0);
+                let sim = vocab.similarity(rel, ep.relation);
+                let amount = on * (base / denom) * if rix == 1.0 { sim } else { sim.powf(rix) };
+                if amount <= 0.0 || amount < min_intensity {
+                    continue;
+                }
+                *through.entry((x, ep.relation)).or_insert(0.0) += amount;
+            }
+        }
+        if through.is_empty() {
+            break;
+        }
+        arrivals = through;
+    }
+}
 
 /// Multi-seed diffusion. Equivalent to summing single-seed diffusions (linear).
 pub fn propagate(
@@ -89,11 +146,14 @@ pub fn propagate_single(
     // reached ball rather than the whole graph).
     let mut denom_cache: HashMap<NodeId, f32> = HashMap::new();
 
+    let transparent = graph.has_transparency() && !params.opaque;
+
     for depth in 0..params.max_depth {
         if frontier.is_empty() {
             break;
         }
         let mut next: HashMap<FrontierKey, f32> = HashMap::new();
+        let mut arrivals: HashMap<(NodeId, RelationId), f32> = HashMap::new();
 
         for (&(u, r_in), &mass) in frontier.iter() {
             if mass < params.min_intensity {
@@ -140,11 +200,21 @@ pub fn propagate_single(
                 if transmitted < params.min_intensity {
                     continue;
                 }
+                if transparent {
+                    *arrivals.entry((v, ep.relation)).or_insert(0.0) += transmitted;
+                    continue;
+                }
                 // READOUT is weighted by arrival depth; FLOW stays raw so mass keeps
                 // propagating through depths that score zero.
                 *totals.entry(v).or_insert(0.0) += weight_at(depth + 1) * transmitted;
                 *next.entry((v, Some(ep.relation))).or_insert(0.0) += transmitted;
             }
+        }
+        if transparent {
+            pass_through(graph, vocab, &mut denom_cache, arrivals, params.min_intensity, |v, rel, m| {
+                *totals.entry(v).or_insert(0.0) += weight_at(depth + 1) * m;
+                *next.entry((v, Some(rel))).or_insert(0.0) += m;
+            });
         }
         frontier = next;
     }
@@ -188,11 +258,14 @@ fn propagate_single_layered(
     let mut frontier: HashMap<FrontierKey, f32> = HashMap::new();
     frontier.insert((seed, query_relation), initial_mass);
 
+    let transparent = graph.has_transparency() && !params.opaque;
+
     for depth in 0..d_max {
         if frontier.is_empty() {
             break;
         }
         let mut next: HashMap<FrontierKey, f32> = HashMap::new();
+        let mut arrivals: HashMap<(NodeId, RelationId), f32> = HashMap::new();
         for (&(u, r_in), &mass) in frontier.iter() {
             if mass < params.min_intensity {
                 continue;
@@ -235,10 +308,21 @@ fn propagate_single_layered(
                 if transmitted < params.min_intensity {
                     continue;
                 }
+                if transparent {
+                    *arrivals.entry((v, ep.relation)).or_insert(0.0) += transmitted;
+                    continue;
+                }
                 per_depth.entry(v).or_insert_with(|| vec![0.0; d_max + 1])[depth + 1] += transmitted;
                 *incoming.entry(v).or_default().entry(ep.relation).or_insert(0.0) += transmitted;
                 *next.entry((v, Some(ep.relation))).or_insert(0.0) += transmitted;
             }
+        }
+        if transparent {
+            pass_through(graph, vocab, &mut denom_cache, arrivals, params.min_intensity, |v, rel, m| {
+                per_depth.entry(v).or_insert_with(|| vec![0.0; d_max + 1])[depth + 1] += m;
+                *incoming.entry(v).or_default().entry(rel).or_insert(0.0) += m;
+                *next.entry((v, Some(rel))).or_insert(0.0) += m;
+            });
         }
         frontier = next;
     }
@@ -325,11 +409,93 @@ mod tests {
         Graph::from_adjacency(4, adj, NodeProps::default()).unwrap()
     }
 
+    fn loose() -> PropagationParams {
+        PropagationParams { max_depth: 3, min_intensity: 1e-6, depth_weights: None, schedule: None, opaque: false }
+    }
+
+    #[test]
+    fn no_transparency_changes_nothing() {
+        let vocab = RelationVocab::uniform(1);
+        let plain = chain();
+        let mut zeros = chain();
+        zeros.set_transparency(vec![0.0; 4]).unwrap();
+        assert!(!zeros.has_transparency(), "all zeros clears it");
+        // node 3 is transparent but nothing passes on from it (no out-edges): the new path, old numbers
+        let mut unused = chain();
+        unused.set_transparency(vec![0.0, 0.0, 0.0, 1e-9]).unwrap();
+        assert!(unused.has_transparency());
+        let want = propagate_single(&plain, &vocab, 0, 1.0, Some(0), &loose());
+        assert_eq!(propagate_single(&zeros, &vocab, 0, 1.0, Some(0), &loose()), want);
+        let got = propagate_single(&unused, &vocab, 0, 1.0, Some(0), &loose());
+        assert_eq!(got.len(), want.len());
+        for (k, v) in &want {
+            assert!((got[k] - v).abs() < 1e-6, "node {k}");
+        }
+        let (a, b) = (propagate_layered(&plain, &vocab, &[(0, 1.0)], Some(0), &loose()),
+                      propagate_layered(&unused, &vocab, &[(0, 1.0)], Some(0), &loose()));
+        for (k, v) in &a.per_depth {
+            for (x, y) in v.iter().zip(&b.per_depth[k]) {
+                assert!((x - y).abs() < 1e-6, "node {k}");
+            }
+        }
+    }
+
+    #[test]
+    fn transparent_node_costs_no_hop_and_is_not_an_answer() {
+        let vocab = RelationVocab::uniform(1);
+        let mut g = chain();
+        g.set_transparency(vec![0.0, 1.0, 0.0, 0.0]).unwrap();
+        let r = propagate_layered(&g, &vocab, &[(0, 1.0)], Some(0), &loose());
+        assert!(!r.per_depth.contains_key(&1), "the transparent node keeps nothing");
+        // 0 -> (1) -> 2 arrives after ONE hop with only the seed's reflection charged
+        assert!((r.per_depth[&2][1] - 0.85).abs() < 1e-6);
+        assert_eq!(r.per_depth[&2][2], 0.0);
+        assert!((r.per_depth[&3][2] - 0.7225).abs() < 1e-6);
+        let t = propagate_single(&g, &vocab, 0, 1.0, Some(0), &loose());
+        assert!(!t.contains_key(&1) && (t[&2] - 0.85).abs() < 1e-6 && (t[&3] - 0.7225).abs() < 1e-6);
+    }
+
+    #[test]
+    fn an_opaque_query_ignores_transparency() {
+        let vocab = RelationVocab::uniform(1);
+        let mut g = chain();
+        g.set_transparency(vec![0.0, 1.0, 0.0, 0.0]).unwrap();
+        let opaque = PropagationParams { opaque: true, ..loose() };
+        assert_eq!(propagate_single(&g, &vocab, 0, 1.0, Some(0), &opaque), propagate_single(&chain(), &vocab, 0, 1.0, Some(0), &loose()));
+        let (a, b) = (propagate_layered(&g, &vocab, &[(0, 1.0)], Some(0), &opaque), propagate_layered(&chain(), &vocab, &[(0, 1.0)], Some(0), &loose()));
+        assert_eq!(a.per_depth, b.per_depth);
+    }
+
+    #[test]
+    fn half_transparent_node_keeps_half() {
+        let vocab = RelationVocab::uniform(1);
+        let mut g = chain();
+        g.set_transparency(vec![0.0, 0.5, 0.0, 0.0]).unwrap();
+        let r = propagate_layered(&g, &vocab, &[(0, 1.0)], Some(0), &loose());
+        assert!((r.per_depth[&1][1] - 0.425).abs() < 1e-6);
+        assert!((r.per_depth[&2][1] - 0.425).abs() < 1e-6, "passed through: same hop");
+        assert!((r.per_depth[&2][2] - 0.425 * 0.85).abs() < 1e-6, "kept half walks on as usual");
+    }
+
+    #[test]
+    fn a_cycle_of_transparent_nodes_terminates() {
+        // 0 -> 1 <-> 2, both transparent: two passes, then the next node keeps what arrives
+        let e = |dst| (dst, EdgeProps { attenuation: 0.0, relation: 0, is_portal: false });
+        let mut g = Graph::from_adjacency(3, vec![vec![e(1)], vec![e(2)], vec![e(1)]], NodeProps::default()).unwrap();
+        g.set_transparency(vec![0.0, 1.0, 1.0]).unwrap();
+        let vocab = RelationVocab::uniform(1);
+        let r = propagate_layered(&g, &vocab, &[(0, 1.0)], Some(0), &loose());
+        // hop 1: 0 -> (1) -> (2) -> 1 keeps 0.85 after MAX_PASSTHROUGH = 2 passes
+        assert!((r.per_depth[&1][1] - 0.85).abs() < 1e-6);
+        let total: f32 = r.per_depth.values().flatten().sum();
+        assert!(total.is_finite() && total < 10.0);
+    }
+
     #[test]
     fn chain_decays_by_reflection() {
         let g = chain();
         let vocab = RelationVocab::uniform(1);
-        let params = PropagationParams { max_depth: 4, min_intensity: 1e-6, depth_weights: None, schedule: None };
+        let params = PropagationParams { max_depth: 4, min_intensity: 1e-6, depth_weights: None, schedule: None, opaque: false };
         let t = propagate_single(&g, &vocab, 0, 1.0, Some(0), &params);
         // reflection 0.85, p=1, sim=1 => geometric decay.
         assert!((t[&0] - 1.0).abs() < 1e-6);
@@ -350,7 +516,7 @@ mod tests {
             vec!["A".into(), "B".into()],
             vec![1.0, 0.5, 0.5, 1.0],
         ).unwrap();
-        let params = PropagationParams { max_depth: 4, min_intensity: 1e-6, depth_weights: None, schedule: None };
+        let params = PropagationParams { max_depth: 4, min_intensity: 1e-6, depth_weights: None, schedule: None, opaque: false };
         let refr = propagate_single(&g, &vocab, 0, 1.0, Some(0), &params);
         // 1: 1*0.85*1*sim(A,A)=0.85 ; 2: 0.85*0.85*1*sim(A,B)=0.36125
         assert!((refr[&1] - 0.85).abs() < 1e-5);
@@ -370,7 +536,7 @@ mod tests {
         let adj = vec![vec![e(1), e(2)], vec![e(2)], vec![]];
         let g = Graph::from_adjacency(3, adj, NodeProps::default()).unwrap();
         let vocab = RelationVocab::uniform(1);
-        let params = PropagationParams { max_depth: 4, min_intensity: 1e-6, depth_weights: None, schedule: None };
+        let params = PropagationParams { max_depth: 4, min_intensity: 1e-6, depth_weights: None, schedule: None, opaque: false };
         let t = propagate_single(&g, &vocab, 0, 1.0, Some(0), &params);
         // node 0 has 2 out-edges => p=0.5 each.
         // direct 0->2: 1*0.85*0.5 = 0.425
@@ -383,7 +549,7 @@ mod tests {
     fn multi_seed_equals_sum_of_singles() {
         let g = chain();
         let vocab = RelationVocab::uniform(1);
-        let params = PropagationParams { max_depth: 4, min_intensity: 1e-6, depth_weights: None, schedule: None };
+        let params = PropagationParams { max_depth: 4, min_intensity: 1e-6, depth_weights: None, schedule: None, opaque: false };
         let combined = propagate(&g, &vocab, &[(0, 1.0), (1, 1.0)], Some(0), &params);
         let a = propagate_single(&g, &vocab, 0, 1.0, Some(0), &params);
         let b = propagate_single(&g, &vocab, 1, 1.0, Some(0), &params);
@@ -399,12 +565,13 @@ mod tests {
     fn uniform_weights_are_bit_identical_to_none() {
         let g = chain();
         let vocab = RelationVocab::uniform(1);
-        let none = PropagationParams { max_depth: 3, min_intensity: 1e-6, depth_weights: None, schedule: None };
+        let none = PropagationParams { max_depth: 3, min_intensity: 1e-6, depth_weights: None, schedule: None, opaque: false };
         let uni = PropagationParams {
             max_depth: 3,
             min_intensity: 1e-6,
             depth_weights: Some(crate::depth_weights::DepthWeights::uniform(3)),
             schedule: None,
+            opaque: false,
         };
         let a = propagate_single(&g, &vocab, 0, 1.0, Some(0), &none);
         let b = propagate_single(&g, &vocab, 0, 1.0, Some(0), &uni);
@@ -423,6 +590,7 @@ mod tests {
             min_intensity: 1e-6,
             depth_weights: Some(crate::depth_weights::DepthWeights::terminal(3, 1).unwrap()),
             schedule: None,
+            opaque: false,
         };
         let t = propagate_single(&g, &vocab, 0, 1.0, Some(0), &p);
         // Only node 1 (arrives at depth 1) is scored; node 3 arrives at depth 3.
@@ -439,6 +607,7 @@ mod tests {
             min_intensity: 1e-6,
             depth_weights: Some(crate::depth_weights::DepthWeights::terminal(3, 3).unwrap()),
             schedule: None,
+            opaque: false,
         };
         let t = propagate_single(&g, &vocab, 0, 1.0, Some(0), &p);
         // Node 3 is only reachable by flowing through depth-1 and depth-2 nodes that
@@ -460,6 +629,7 @@ mod tests {
                 crate::depth_weights::DepthWeights::from_vec(vec![1.0, 1.0, 1.0, 0.001], 3).unwrap(),
             ),
             schedule: None,
+            opaque: false,
         };
         let t = propagate_single(&g, &vocab, 0, 1.0, Some(0), &p);
         assert!((t[&3] - 0.001 * 0.614125).abs() < 1e-7, "node 3 = {}", t[&3]);
@@ -469,7 +639,7 @@ mod tests {
     fn layered_decomposes_the_chain_by_arrival_depth() {
         let g = chain(); // 0->1->2->3
         let vocab = RelationVocab::uniform(1);
-        let p = PropagationParams { max_depth: 3, min_intensity: 1e-6, depth_weights: None, schedule: None };
+        let p = PropagationParams { max_depth: 3, min_intensity: 1e-6, depth_weights: None, schedule: None, opaque: false };
         let r = propagate_layered(&g, &vocab, &[(0, 1.0)], Some(0), &p);
         // node k arrives only at depth k on a pure chain.
         assert_eq!(r.per_depth[&0], vec![1.0, 0.0, 0.0, 0.0]);
@@ -489,7 +659,7 @@ mod tests {
             crate::depth_weights::DepthWeights::terminal(3, 2).unwrap(),
             crate::depth_weights::DepthWeights::from_vec(vec![0.0, 0.3, 0.7, 1.0], 3).unwrap(),
         ] {
-            let p = PropagationParams { max_depth: 3, min_intensity: 0.0, depth_weights: Some(c.clone()), schedule: None };
+            let p = PropagationParams { max_depth: 3, min_intensity: 0.0, depth_weights: Some(c.clone()), schedule: None, opaque: false };
             let scalar = propagate_single(&g, &vocab, 0, 1.0, Some(0), &p);
             let layered = propagate_layered(&g, &vocab, &[(0, 1.0)], Some(0), &p);
             let cs = c.as_slice();
@@ -508,7 +678,7 @@ mod tests {
         let eb = (2u32, EdgeProps { attenuation: 0.0, relation: 1, is_portal: false });
         let g = Graph::from_adjacency(3, vec![vec![ea], vec![eb], vec![]], NodeProps::default()).unwrap();
         let vocab = RelationVocab::uniform(2);
-        let p = PropagationParams { max_depth: 2, min_intensity: 1e-6, depth_weights: None, schedule: None };
+        let p = PropagationParams { max_depth: 2, min_intensity: 1e-6, depth_weights: None, schedule: None, opaque: false };
         let r = propagate_layered(&g, &vocab, &[(0, 1.0)], Some(0), &p);
         assert_eq!(r.dominant_incoming.get(&1), Some(&0));
         assert_eq!(r.dominant_incoming.get(&2), Some(&1));
@@ -526,7 +696,7 @@ mod tests {
     fn schedule_none_is_bit_identical() {
         let g = chain();
         let vocab = RelationVocab::uniform(1);
-        let base = PropagationParams { max_depth: 3, min_intensity: 1e-6, depth_weights: None, schedule: None };
+        let base = PropagationParams { max_depth: 3, min_intensity: 1e-6, depth_weights: None, schedule: None, opaque: false };
         // Two params values that differ only by an explicit `schedule: None` must be equal;
         // and both equal the pre-feature output (this is the do-no-harm guarantee).
         let a = propagate_single(&g, &vocab, 0, 1.0, Some(0), &base);
@@ -539,13 +709,13 @@ mod tests {
         let vocab = RelationVocab::uniform(2);
         // schedule [A,B] matches both hops => node 2 gets full decayed mass.
         let p_ok = PropagationParams {
-            max_depth: 2, min_intensity: 1e-9, depth_weights: None, schedule: Some(vec![0, 1]),
+            max_depth: 2, min_intensity: 1e-9, depth_weights: None, schedule: Some(vec![0, 1]), opaque: false,
         };
         let t = propagate_single(&g, &vocab, 0, 1.0, Some(0), &p_ok);
         assert!((t[&2] - 0.7225).abs() < 1e-5, "matching schedule, got {}", t[&2]);
         // schedule [A,A] mismatches hop 2 (edge is B) => node 2 gets the floor on that hop.
         let p_bad = PropagationParams {
-            max_depth: 2, min_intensity: 1e-9, depth_weights: None, schedule: Some(vec![0, 0]),
+            max_depth: 2, min_intensity: 1e-9, depth_weights: None, schedule: Some(vec![0, 0]), opaque: false,
         };
         let t2 = propagate_single(&g, &vocab, 0, 1.0, Some(0), &p_bad);
         // node2 = 0.85 * 0.85 * 1.0(p) * SCHEDULE_FLOOR(0.05) = 0.036125
@@ -559,7 +729,7 @@ mod tests {
         // hop 1 must use the VOCAB (0.5), not the floor (0.05).
         let vocab = RelationVocab::new(vec!["A".into(), "B".into()], vec![1.0, 0.5, 0.5, 1.0]).unwrap();
         let p = PropagationParams {
-            max_depth: 2, min_intensity: 1e-9, depth_weights: None, schedule: Some(vec![0]),
+            max_depth: 2, min_intensity: 1e-9, depth_weights: None, schedule: Some(vec![0]), opaque: false,
         };
         let t = propagate_single(&g, &vocab, 0, 1.0, Some(0), &p);
         // node2 = 0.85 * 0.85 * 1.0 * sim(A,B)=0.5 = 0.36125  (vocab fallback, NOT floor)
@@ -575,6 +745,7 @@ mod tests {
             max_depth: 2, min_intensity: 1e-9,
             depth_weights: Some(crate::depth_weights::DepthWeights::terminal(2, 2).unwrap()),
             schedule: Some(vec![0, 1]),
+            opaque: false,
         };
         let t = propagate_single(&g, &vocab, 0, 1.0, Some(0), &p);
         assert!((t[&2] - 0.7225).abs() < 1e-5, "node 2 = {}", t[&2]);
@@ -587,7 +758,7 @@ mod tests {
         let vocab = RelationVocab::uniform(2);
         let c = crate::depth_weights::DepthWeights::from_vec(vec![0.0, 0.4, 1.0], 2).unwrap();
         let p = PropagationParams {
-            max_depth: 2, min_intensity: 0.0, depth_weights: Some(c.clone()), schedule: Some(vec![0, 1]),
+            max_depth: 2, min_intensity: 0.0, depth_weights: Some(c.clone()), schedule: Some(vec![0, 1]), opaque: false,
         };
         let scalar = propagate_single(&g, &vocab, 0, 1.0, Some(0), &p);
         let layered = propagate_layered(&g, &vocab, &[(0, 1.0)], Some(0), &p);
@@ -620,7 +791,7 @@ mod tests {
         .unwrap();
         let vocab = RelationVocab::uniform(2);
         let seeds = [(0u32, 1.0f32), (1u32, 0.5f32), (2u32, 0.75f32)];
-        let params = PropagationParams { max_depth: 4, min_intensity: 1e-9, depth_weights: None, schedule: None };
+        let params = PropagationParams { max_depth: 4, min_intensity: 1e-9, depth_weights: None, schedule: None, opaque: false };
 
         let layered = propagate_layered(&g, &vocab, &seeds, Some(0), &params);
         let scalar = propagate(&g, &vocab, &seeds, Some(0), &params); // uniform weights
@@ -649,7 +820,7 @@ mod tests {
         .unwrap();
         let vocab = RelationVocab::uniform(2);
         let seeds = [(0u32, 1.0f32), (2u32, 1.0f32)];
-        let params = PropagationParams { max_depth: 4, min_intensity: 1e-9, depth_weights: None, schedule: None };
+        let params = PropagationParams { max_depth: 4, min_intensity: 1e-9, depth_weights: None, schedule: None, opaque: false };
 
         let a = propagate_layered(&g, &vocab, &seeds, None, &params);
         let b = propagate_layered(&g, &vocab, &seeds, None, &params);

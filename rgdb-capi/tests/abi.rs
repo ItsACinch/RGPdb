@@ -33,7 +33,7 @@ fn last_error() -> String {
 
 fn query(h: *const RgdbHandle, seed: u32, w: &[f32]) -> Result<Vec<RgdbScored>, String> {
     let seeds = [RgdbScored { node: seed, score: 1.0 }];
-    let p = RgdbQueryParams { max_depth: 3, min_intensity: 1e-3, depth_weights: w.as_ptr(), n_depth_weights: w.len() };
+    let p = RgdbQueryParams { max_depth: 3, min_intensity: 1e-3, depth_weights: w.as_ptr(), n_depth_weights: w.len(), opaque: 0 };
     let (mut out, mut len) = (std::ptr::null_mut(), 0usize);
     if unsafe { rgdb_engine_query(h, seeds.as_ptr(), 1, &p, &mut out, &mut len) } != 0 {
         return Err(last_error());
@@ -48,7 +48,7 @@ const W: [f32; 4] = [0.25, 1.0, 1.0, 1.0];
 
 #[test]
 fn abi_version() {
-    assert_eq!(rgdb_abi_version(), 1);
+    assert_eq!(rgdb_abi_version(), 2);
 }
 
 #[test]
@@ -71,12 +71,41 @@ fn query_matches_rust_api() {
         min_intensity: 1e-3,
         depth_weights: Some(rgdb_core::depth_weights::DepthWeights::from_vec(W.to_vec(), 3).unwrap()),
         schedule: None,
+        opaque: false,
     };
     let want: Vec<RgdbScored> =
         eng.query(&[(0, 1.0)], None, None, &params).ranked.into_iter().map(|(node, score)| RgdbScored { node, score }).collect();
     assert_eq!(got, want);
     assert!(got.iter().any(|s| s.node == 2) && got.iter().any(|s| s.node == 3), "{got:?}");
     assert!(unsafe { rgdb_engine_heap_bytes(h) } > 0);
+    unsafe { rgdb_engine_free(h) };
+}
+
+#[test]
+fn transparent_nodes_pass_light_on_and_opaque_queries_ignore_them() {
+    let h = new_engine(4, &edges(), &NAMES);
+    let plain = query(h, 0, &W).unwrap();
+    let heap = unsafe { rgdb_engine_heap_bytes(h) };
+    let t = [0.0f32, 1.0, 0.0, 0.0]; // node 1 only links 0 and 2
+    assert_ne!(unsafe { rgdb_engine_set_transparency(h, t.as_ptr(), 3) }, 0);
+    assert!(last_error().contains("transparency"), "{}", last_error());
+    assert_eq!(unsafe { rgdb_engine_set_transparency(h, t.as_ptr(), 4) }, 0, "{}", last_error());
+    assert_eq!(unsafe { rgdb_engine_heap_bytes(h) }, heap + 16);
+    let score = |v: &[RgdbScored], n: u32| v.iter().find(|s| s.node == n).map_or(0.0, |s| s.score);
+    let through = query(h, 0, &W).unwrap();
+    assert_eq!(score(&through, 1), 0.0, "a transparent node is not an answer");
+    assert!(score(&through, 2) > score(&plain, 2), "node 2 is one hop closer: {through:?} vs {plain:?}");
+
+    let seeds = [RgdbScored { node: 0, score: 1.0 }];
+    let p = RgdbQueryParams { max_depth: 3, min_intensity: 1e-3, depth_weights: W.as_ptr(), n_depth_weights: W.len(), opaque: 1 };
+    let (mut out, mut len) = (std::ptr::null_mut(), 0usize);
+    assert_eq!(unsafe { rgdb_engine_query(h, seeds.as_ptr(), 1, &p, &mut out, &mut len) }, 0, "{}", last_error());
+    assert_eq!(unsafe { std::slice::from_raw_parts(out, len) }, &plain[..]);
+    unsafe { rgdb_scored_free(out, len) };
+
+    assert_eq!(unsafe { rgdb_engine_set_transparency(h, std::ptr::null(), 0) }, 0);
+    assert_eq!(query(h, 0, &W).unwrap(), plain);
+    assert_eq!(unsafe { rgdb_engine_heap_bytes(h) }, heap);
     unsafe { rgdb_engine_free(h) };
 }
 
@@ -91,7 +120,7 @@ fn errors_are_reported_not_panicked() {
     assert!(query(h, 7, &W).unwrap_err().contains("seed node 7"));
     assert!(query(h, 0, &[1.0, 1.0]).unwrap_err().contains("depth_weights"));
     assert!(query(h, 0, &[]).is_ok(), "uniform weights when none given");
-    let p = RgdbQueryParams { max_depth: 3, min_intensity: 1e-3, depth_weights: std::ptr::null(), n_depth_weights: 0 };
+    let p = RgdbQueryParams { max_depth: 3, min_intensity: 1e-3, depth_weights: std::ptr::null(), n_depth_weights: 0, opaque: 0 };
     assert_ne!(unsafe { rgdb_engine_query(h, std::ptr::null(), 0, &p, std::ptr::null_mut(), std::ptr::null_mut()) }, 0);
     unsafe { rgdb_engine_free(h) };
     unsafe { rgdb_engine_free(std::ptr::null_mut()) };
@@ -102,7 +131,7 @@ fn hinted_query_learns_depth_from_feedback() {
     let es = edges();
     let h = new_engine(4, &es, &NAMES);
     let seeds = [RgdbScored { node: 0, score: 1.0 }];
-    let p = RgdbQueryParams { max_depth: 4, min_intensity: 0.0, depth_weights: std::ptr::null(), n_depth_weights: 0 };
+    let p = RgdbQueryParams { max_depth: 4, min_intensity: 0.0, depth_weights: std::ptr::null(), n_depth_weights: 0, opaque: 0 };
     let run = |hint: u32| {
         let (mut out, mut len, mut qid) = (std::ptr::null_mut(), 0usize, 0u64);
         assert_eq!(unsafe { rgdb_engine_query_hinted(h, seeds.as_ptr(), 1, &p, hint, &mut out, &mut len, &mut qid) }, 0, "{}", last_error());
@@ -132,7 +161,7 @@ fn hinted_query_learns_depth_from_feedback() {
 fn learned_state_survives_save_and_restore() {
     let es = edges();
     let seeds = [RgdbScored { node: 0, score: 1.0 }];
-    let p = RgdbQueryParams { max_depth: 4, min_intensity: 0.0, depth_weights: std::ptr::null(), n_depth_weights: 0 };
+    let p = RgdbQueryParams { max_depth: 4, min_intensity: 0.0, depth_weights: std::ptr::null(), n_depth_weights: 0, opaque: 0 };
     let run = |h: *const RgdbHandle| {
         let (mut out, mut len, mut qid) = (std::ptr::null_mut(), 0usize, 0u64);
         assert_eq!(unsafe { rgdb_engine_query_hinted(h, seeds.as_ptr(), 1, &p, 2, &mut out, &mut len, &mut qid) }, 0, "{}", last_error());
@@ -179,7 +208,7 @@ fn profile_classes_learn_apart() {
     let es = edges();
     let h = new_engine(4, &es, &NAMES);
     let seeds = [RgdbScored { node: 0, score: 1.0 }];
-    let p = RgdbQueryParams { max_depth: 4, min_intensity: 0.0, depth_weights: std::ptr::null(), n_depth_weights: 0 };
+    let p = RgdbQueryParams { max_depth: 4, min_intensity: 0.0, depth_weights: std::ptr::null(), n_depth_weights: 0, opaque: 0 };
     let run = |class: Option<u32>| {
         let (mut out, mut len, mut qid) = (std::ptr::null_mut(), 0usize, 0u64);
         let rc = match class {

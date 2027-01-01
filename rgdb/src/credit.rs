@@ -3,7 +3,7 @@
 use hashbrown::{HashMap, HashSet};
 
 use crate::graph::{Graph, NodeId, RelationId};
-use crate::propagation::PropagationParams;
+use crate::propagation::{PropagationParams, MAX_PASSTHROUGH};
 use crate::relation::RelationVocab;
 
 /// A propagation state: a node, plus the relation of the edge we arrived by.
@@ -49,7 +49,65 @@ fn hop_weight(
     props.reflection * p * sim_term
 }
 
-/// `F[k]` = mass at each state after exactly `k` hops. Mirrors the forward kernel.
+/// An arrival inside a hop: (node, relation arrived on). Kept per number of passthroughs already made
+/// in that hop (`Graph::transparency`; index 0 = straight off the hop's edge).
+type Arrival = (NodeId, RelationId);
+type Arrivals = Vec<HashMap<Arrival, f32>>;
+
+/// Share of an arrival that node `v` hands on when it arrives after `pass` passthroughs.
+fn pass_share(graph: &Graph, v: NodeId, pass: usize) -> f32 {
+    if pass < MAX_PASSTHROUGH { graph.transparency(v) } else { 0.0 }
+}
+
+/// Weight of the passthrough `(v, r_in) --[r_out]--> x` per unit handed on: the edge share and
+/// refraction of a hop, without the reflection (the kernel's `pass_through`).
+fn pass_weight(graph: &Graph, vocab: &RelationVocab, v: NodeId, r_in: RelationId, r_out: RelationId, base: f32, denom: f32) -> f32 {
+    if base <= 0.0 || denom <= 0.0 {
+        return 0.0;
+    }
+    let rix = graph.node_props()[v as usize].refraction_index;
+    let sim = vocab.similarity(r_in, r_out);
+    (base / denom) * if rix == 1.0 { sim } else { sim.powf(rix) }
+}
+
+/// Value of an arrival per pass count, given the value `kept` of what a node keeps: a node with
+/// transparency `t` keeps `1 - t` and hands `t` on to its neighbours, which arrive one pass later.
+fn arrival_values(
+    graph: &Graph,
+    vocab: &RelationVocab,
+    ball: &[Vec<Arrival>],
+    kept: &HashMap<State, f32>,
+    denom_cache: &mut HashMap<NodeId, f32>,
+) -> Arrivals {
+    let mut out: Arrivals = vec![HashMap::new(); MAX_PASSTHROUGH + 1];
+    for pass in (0..=MAX_PASSTHROUGH).rev() {
+        let mut cur: HashMap<Arrival, f32> = HashMap::with_capacity(ball[pass].len());
+        for &(v, r) in &ball[pass] {
+            let t = pass_share(graph, v, pass);
+            let mut acc = (1.0 - t) * kept.get(&(v, Some(r))).copied().unwrap_or(0.0);
+            if t > 0.0 {
+                let denom = out_weight_sum(graph, v, denom_cache);
+                for (x, ep) in graph.neighbors(v) {
+                    let base = (1.0 - ep.attenuation).max(0.0);
+                    if let Some(&bx) = out[pass + 1].get(&(x, ep.relation)) {
+                        acc += t * pass_weight(graph, vocab, v, r, ep.relation, base, denom) * bx;
+                    }
+                }
+            }
+            cur.insert((v, r), acc);
+        }
+        out[pass] = cur;
+    }
+    out
+}
+
+/// True when this query passes light through transparent nodes.
+fn transparent(graph: &Graph, params: &PropagationParams) -> bool {
+    graph.has_transparency() && !params.opaque
+}
+
+/// `F[k]` = mass at each state after exactly `k` hops. Mirrors the forward kernel. With transparent
+/// nodes, also the arrivals inside each hop (`[k][pass]`; empty otherwise).
 fn forward(
     graph: &Graph,
     vocab: &RelationVocab,
@@ -57,10 +115,12 @@ fn forward(
     query_relation: Option<RelationId>,
     params: &PropagationParams,
     denom_cache: &mut HashMap<NodeId, f32>,
-) -> Vec<HashMap<State, f32>> {
+) -> (Vec<HashMap<State, f32>>, Vec<Arrivals>) {
     let d = params.max_depth;
     let n = graph.num_nodes();
     let mut f: Vec<HashMap<State, f32>> = vec![HashMap::new(); d + 1];
+    let through = transparent(graph, params);
+    let mut arr: Vec<Arrivals> = vec![vec![HashMap::new(); if through { MAX_PASSTHROUGH + 1 } else { 0 }]; d + 1];
 
     for &(s, m) in seeds {
         if (s as usize) < n && m >= params.min_intensity && m > 0.0 {
@@ -85,11 +145,37 @@ fn forward(
                 if t <= 0.0 || t < params.min_intensity {
                     continue;
                 }
-                *f[k + 1].entry((v, Some(ep.relation))).or_insert(0.0) += t;
+                if through {
+                    *arr[k + 1][0].entry((v, ep.relation)).or_insert(0.0) += t;
+                } else {
+                    *f[k + 1].entry((v, Some(ep.relation))).or_insert(0.0) += t;
+                }
+            }
+        }
+        for pass in 0..arr[k + 1].len() {
+            let here: Vec<(Arrival, f32)> = arr[k + 1][pass].iter().map(|(&a, &m)| (a, m)).collect();
+            for ((v, r), mass) in here {
+                let t = pass_share(graph, v, pass);
+                if t < 1.0 {
+                    *f[k + 1].entry((v, Some(r))).or_insert(0.0) += mass * (1.0 - t);
+                }
+                let on = mass * t;
+                if on <= 0.0 || on < params.min_intensity {
+                    continue;
+                }
+                let denom = out_weight_sum(graph, v, denom_cache);
+                for (x, ep) in graph.neighbors(v) {
+                    let base = (1.0 - ep.attenuation).max(0.0);
+                    let amount = on * pass_weight(graph, vocab, v, r, ep.relation, base, denom);
+                    if amount <= 0.0 || amount < params.min_intensity {
+                        continue;
+                    }
+                    *arr[k + 1][pass + 1].entry((x, ep.relation)).or_insert(0.0) += amount;
+                }
             }
         }
     }
-    f
+    (f, arr)
 }
 
 /// `B[j][(v,r)]` = total weight of continuations from `(v,r)` that arrive at `target`
@@ -100,6 +186,7 @@ fn backward(
     vocab: &RelationVocab,
     target: NodeId,
     ball: &[State],
+    arrivals: &[Vec<Arrival>],
     params: &PropagationParams,
     denom_cache: &mut HashMap<NodeId, f32>,
 ) -> Vec<HashMap<State, f32>> {
@@ -111,6 +198,8 @@ fn backward(
     }
 
     for j in 1..=d {
+        // with transparent nodes, a hop lands on an arrival, which is worth what is kept along its passes
+        let landed = (!arrivals.is_empty()).then(|| arrival_values(graph, vocab, arrivals, &b[j - 1], denom_cache));
         let mut cur: HashMap<State, f32> = HashMap::with_capacity(ball.len());
         for &(v, r) in ball {
             // Exact remaining length: no target re-add. B[j] is mass over
@@ -124,7 +213,11 @@ fn backward(
                     if w <= 0.0 {
                         continue;
                     }
-                    if let Some(&bx) = b[j - 1].get(&(x, Some(ep.relation))) {
+                    let bx = match &landed {
+                        Some(a) => a[0].get(&(x, ep.relation)),
+                        None => b[j - 1].get(&(x, Some(ep.relation))),
+                    };
+                    if let Some(&bx) = bx {
                         acc += w * bx;
                     }
                 }
@@ -144,6 +237,14 @@ fn ball_of(f: &[HashMap<State, f32>]) -> Vec<State> {
         }
     }
     set.into_iter().collect()
+}
+
+/// Every arrival seen at each pass count, over all hops (empty when no node is transparent).
+fn arrival_ball(arr: &[Arrivals]) -> Vec<Vec<Arrival>> {
+    let passes = arr.first().map_or(0, Vec::len);
+    (0..passes)
+        .map(|p| arr.iter().flat_map(|a| a[p].keys().copied()).collect::<HashSet<Arrival>>().into_iter().collect())
+        .collect()
 }
 
 /// L1-normalized credit per `(r_in, r_out)` transition for a rewarded `target`.
@@ -180,9 +281,10 @@ pub fn credit(
     }
 
     let mut denom_cache: HashMap<NodeId, f32> = HashMap::new();
-    let f = forward(graph, vocab, seeds, query_relation, params, &mut denom_cache);
+    let (f, arr) = forward(graph, vocab, seeds, query_relation, params, &mut denom_cache);
     let ball = ball_of(&f);
-    let b = backward(graph, vocab, target, &ball, params, &mut denom_cache);
+    let arrivals = arrival_ball(&arr);
+    let b = backward(graph, vocab, target, &ball, &arrivals, params, &mut denom_cache);
 
     // c[L] weights a path of total length L. A hop at forward position k+1 with j
     // hops remaining sits on a length-(k+1+j) path. Precompute per forward level k:
@@ -212,6 +314,7 @@ pub fn credit(
 
     let mut flow: HashMap<(RelationId, RelationId), f32> = HashMap::new();
     for k in 0..d {
+        let landed = (!arrivals.is_empty()).then(|| arrival_values(graph, vocab, &arrivals, &gk[k], &mut denom_cache));
         let states: Vec<(State, f32)> = f[k].iter().map(|(&s, &m)| (s, m)).collect();
         for ((u, r_in), mass) in states {
             if mass <= 0.0 {
@@ -232,11 +335,33 @@ pub fn credit(
                 if w <= 0.0 {
                     continue;
                 }
-                let bv = gk[k].get(&(v, Some(ep.relation))).copied().unwrap_or(0.0);
+                let bv = match &landed {
+                    Some(a) => a[0].get(&(v, ep.relation)),
+                    None => gk[k].get(&(v, Some(ep.relation))),
+                };
+                let bv = bv.copied().unwrap_or(0.0);
                 if bv <= 0.0 {
                     continue;
                 }
                 *flow.entry((r_from, ep.relation)).or_insert(0.0) += mass * w * bv;
+            }
+        }
+        // the transition made inside a transparent node is credited like any other
+        let Some(landed) = landed else { continue };
+        for pass in 0..MAX_PASSTHROUGH {
+            for (&(v, r), &mass) in &arr[k + 1][pass] {
+                let on = mass * pass_share(graph, v, pass);
+                if on <= 0.0 {
+                    continue;
+                }
+                let denom = out_weight_sum(graph, v, &mut denom_cache);
+                for (x, ep) in graph.neighbors(v) {
+                    let base = (1.0 - ep.attenuation).max(0.0);
+                    let bx = landed[pass + 1].get(&(x, ep.relation)).copied().unwrap_or(0.0);
+                    if bx > 0.0 {
+                        *flow.entry((r, ep.relation)).or_insert(0.0) += on * pass_weight(graph, vocab, v, r, ep.relation, base, denom) * bx;
+                    }
+                }
             }
         }
     }
@@ -267,9 +392,10 @@ pub fn backward_mass_at_target(
         return 0.0;
     }
     let mut denom_cache: HashMap<NodeId, f32> = HashMap::new();
-    let f = forward(graph, vocab, seeds, query_relation, params, &mut denom_cache);
+    let (f, arr) = forward(graph, vocab, seeds, query_relation, params, &mut denom_cache);
     let ball = ball_of(&f);
-    let b = backward(graph, vocab, target, &ball, params, &mut denom_cache);
+    let arrivals = arrival_ball(&arr);
+    let b = backward(graph, vocab, target, &ball, &arrivals, params, &mut denom_cache);
 
     let c = params.depth_weights.as_ref().map(|w| w.as_slice());
     debug_assert!(
@@ -297,7 +423,7 @@ mod tests {
 
     fn exact() -> PropagationParams {
         // The forward/backward invariant is exact only without pruning.
-        PropagationParams { max_depth: 4, min_intensity: 0.0, depth_weights: None, schedule: None }
+        PropagationParams { max_depth: 4, min_intensity: 0.0, depth_weights: None, schedule: None, opaque: false }
     }
 
     fn chain() -> Graph {
@@ -313,6 +439,50 @@ mod tests {
         let g = Graph::from_adjacency(3, vec![vec![ea], vec![eb], vec![]], NodeProps::default()).unwrap();
         let v = RelationVocab::new(vec!["A".into(), "B".into()], vec![1.0, 0.5, 0.5, 1.0]).unwrap();
         (g, v)
+    }
+
+    /// 0 -A-> 1 -B-> 2 -A-> 3 with node 1 transparent: the kernel reaches 2 in one hop and 3 in two.
+    fn through() -> (Graph, RelationVocab) {
+        let e = |dst, relation| (dst, EdgeProps { attenuation: 0.0, relation, is_portal: false });
+        let adj = vec![vec![e(1, 0)], vec![e(2, 1)], vec![e(3, 0)], vec![]];
+        let mut g = Graph::from_adjacency(4, adj, NodeProps::default()).unwrap();
+        g.set_transparency(vec![0.0, 1.0, 0.0, 0.0]).unwrap();
+        (g, RelationVocab::new(vec!["A".into(), "B".into()], vec![1.0, 0.5, 0.5, 1.0]).unwrap())
+    }
+
+    #[test]
+    fn backward_matches_forward_through_transparent_nodes() {
+        let (mut g, v) = through();
+        for t in [1.0, 0.4] {
+            g.set_transparency(vec![0.0, t, t, 0.0]).unwrap(); // node 2 too: a chain of two
+            for depth in [1, 2, 4] {
+                let p = PropagationParams { max_depth: depth, ..exact() };
+                let fwd = propagate(&g, &v, &[(0, 1.0)], Some(0), &p);
+                for target in 1..4u32 {
+                    let want = fwd.get(&target).copied().unwrap_or(0.0);
+                    let bwd = backward_mass_at_target(&g, &v, &[(0, 1.0)], Some(0), target, &p);
+                    assert!((bwd - want).abs() < 1e-5, "t {t} depth {depth} target {target}: bwd {bwd} != fwd {want}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn credit_flows_through_a_transparent_node() {
+        let (g, v) = through();
+        // one hop: 0 -A-> (1) -B-> 2. Unreachable in one hop if node 1 were opaque.
+        let p = PropagationParams { max_depth: 1, ..exact() };
+        let mut c = credit(&g, &v, &[(0, 1.0)], Some(0), 2, &p);
+        c.sort_by_key(|&(a, b, _)| (a, b));
+        assert_eq!(c.iter().map(|&(a, b, _)| (a, b)).collect::<Vec<_>>(), vec![(0, 0), (0, 1)]);
+        assert!((c[0].2 - 0.5).abs() < 1e-5 && (c[1].2 - 0.5).abs() < 1e-5, "{c:?}");
+        // the opaque query credits as before the graph had transparent nodes
+        let opaque = PropagationParams { opaque: true, ..p.clone() };
+        assert!(credit(&g, &v, &[(0, 1.0)], Some(0), 2, &opaque).is_empty());
+        let deep = PropagationParams { opaque: true, ..exact() };
+        let mut plain = through().0;
+        plain.set_transparency(vec![0.0; 4]).unwrap();
+        assert_eq!(credit(&g, &v, &[(0, 1.0)], Some(0), 3, &deep), credit(&plain, &v, &[(0, 1.0)], Some(0), 3, &exact()));
     }
 
     #[test]
@@ -407,7 +577,7 @@ mod tests {
         let e = |dst| (dst, EdgeProps { attenuation: 0.0, relation: 0, is_portal: false });
         let g = Graph::from_adjacency(2, vec![vec![e(1)], vec![e(1)]], NodeProps::default()).unwrap();
         let v = RelationVocab::uniform(1);
-        let p = PropagationParams { max_depth: 2, min_intensity: 0.0, depth_weights: None, schedule: None };
+        let p = PropagationParams { max_depth: 2, min_intensity: 0.0, depth_weights: None, schedule: None, opaque: false };
         let fwd = *propagate(&g, &v, &[(0, 1.0)], Some(0), &p).get(&1).unwrap();
         let bwd = backward_mass_at_target(&g, &v, &[(0, 1.0)], Some(0), 1, &p);
         assert!((fwd - 1.5725).abs() < 1e-5, "forward drifted: {fwd}");
@@ -422,7 +592,7 @@ mod tests {
         let eb = (2u32, EdgeProps { attenuation: 0.0, relation: 1, is_portal: false });
         let g = Graph::from_adjacency(3, vec![vec![ea], vec![eb], vec![]], NodeProps::default()).unwrap();
         let v = RelationVocab::uniform(2);
-        let p = PropagationParams { max_depth: 2, min_intensity: 0.0, depth_weights: None, schedule: None };
+        let p = PropagationParams { max_depth: 2, min_intensity: 0.0, depth_weights: None, schedule: None, opaque: false };
         let c = credit(&g, &v, &[(0, 1.0)], None, 2, &p);
         assert_eq!(c.len(), 1, "only the typed second hop is credited");
         assert_eq!((c[0].0, c[0].1), (0, 1));
@@ -436,7 +606,7 @@ mod tests {
         let e2 = (2u32, EdgeProps { attenuation: 0.5, relation: 0, is_portal: false });
         let g = Graph::from_adjacency(3, vec![vec![e1, e2], vec![], vec![]], NodeProps::default()).unwrap();
         let v = RelationVocab::uniform(1);
-        let p = PropagationParams { max_depth: 1, min_intensity: 0.0, depth_weights: None, schedule: None };
+        let p = PropagationParams { max_depth: 1, min_intensity: 0.0, depth_weights: None, schedule: None, opaque: false };
         let fwd = *propagate(&g, &v, &[(0, 1.0)], Some(0), &p).get(&1).unwrap();
         let bwd = backward_mass_at_target(&g, &v, &[(0, 1.0)], Some(0), 1, &p);
         let expected = 0.85f32 * (1.0 / 1.5); // reflection * p(0->1)
@@ -473,7 +643,7 @@ mod tests {
     }
 
     fn params_with(c: Option<crate::depth_weights::DepthWeights>) -> PropagationParams {
-        PropagationParams { max_depth: 2, min_intensity: 0.0, depth_weights: c, schedule: None }
+        PropagationParams { max_depth: 2, min_intensity: 0.0, depth_weights: c, schedule: None, opaque: false }
     }
 
     #[test]
