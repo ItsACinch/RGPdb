@@ -36,12 +36,13 @@ fn vocab_from_matrix(names: Vec<String>, flat_similarity: Vec<f32>) -> PyResult<
 }
 
 #[pyfunction]
-#[pyo3(signature = (num_nodes, adjacency, node_reflections=None, node_refractions=None))]
+#[pyo3(signature = (num_nodes, adjacency, node_reflections=None, node_refractions=None, node_transparency=None))]
 fn build_graph(
     num_nodes: usize,
     adjacency: Vec<Vec<(u32, f32, u16)>>,
     node_reflections: Option<Vec<f32>>,
     node_refractions: Option<Vec<f32>>,
+    node_transparency: Option<Vec<f32>>,
 ) -> PyResult<PyGraph> {
     let adj: Vec<Vec<(NodeId, EdgeProps)>> = adjacency
         .into_iter()
@@ -65,6 +66,9 @@ fn build_graph(
         if changed {
             let _ = graph.set_node_props(i as NodeId, p);
         }
+    }
+    if let Some(t) = node_transparency {
+        graph.set_transparency(t).map_err(|e| pyo3::exceptions::PyValueError::new_err(format!("{e:?}")))?;
     }
     Ok(PyGraph { inner: graph })
 }
@@ -98,6 +102,7 @@ fn propagate(
         min_intensity,
         depth_weights: to_depth_weights(depth_weights, max_depth)?,
         schedule,
+        opaque: false,
     };
     let totals = rust_propagate(&graph.inner, &vocab.inner, &seeds, query_relation, &params);
     Ok(totals.into_iter().collect())
@@ -114,7 +119,7 @@ fn propagate_layered(
     min_intensity: f32,
     schedule: Option<Vec<u16>>,
 ) -> (Vec<(u32, Vec<f32>)>, Vec<(u32, u16)>) {
-    let params = PropagationParams { max_depth, min_intensity, depth_weights: None, schedule };
+    let params = PropagationParams { max_depth, min_intensity, depth_weights: None, schedule, opaque: false };
     let r = rust_propagate_layered(&graph.inner, &vocab.inner, &seeds, query_relation, &params);
     let per_depth = r.per_depth.into_iter().collect();
     let dominant = r.dominant_incoming.into_iter().collect();
@@ -146,7 +151,8 @@ impl PyEngine {
             .map_err(|e| pyo3::exceptions::PyValueError::new_err(format!("{e}")))
     }
 
-    #[pyo3(signature = (seeds, query_relation=None, max_depth=4, min_intensity=1e-3, depth_weights=None, hop_hint=None, schedule=None))]
+    #[pyo3(signature = (seeds, query_relation=None, max_depth=4, min_intensity=1e-3, depth_weights=None, hop_hint=None, schedule=None, opaque=false))]
+    #[allow(clippy::too_many_arguments)]
     fn query(
         &self,
         seeds: Vec<(u32, f32)>,
@@ -156,12 +162,14 @@ impl PyEngine {
         depth_weights: Option<Vec<f32>>,
         hop_hint: Option<usize>,
         schedule: Option<Vec<u16>>,
+        opaque: bool,
     ) -> PyResult<(Vec<(u32, f32)>, u64)> {
         let params = PropagationParams {
             max_depth,
             min_intensity,
             depth_weights: to_depth_weights(depth_weights, max_depth)?,
             schedule,
+            opaque,
         };
         let r = self.inner.query(&seeds, query_relation, hop_hint, &params);
         Ok((r.ranked, r.query_id))

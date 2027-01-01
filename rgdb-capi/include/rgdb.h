@@ -15,7 +15,7 @@
 extern "C" {
 #endif
 
-#define RGDB_ABI_VERSION 1u
+#define RGDB_ABI_VERSION 2u
 
 typedef struct RgdbHandle RgdbHandle;
 
@@ -46,6 +46,7 @@ typedef struct {
     float min_intensity;
     const float *depth_weights; /* NULL with n_depth_weights 0 = uniform; else exactly max_depth + 1 */
     size_t n_depth_weights;
+    uint8_t opaque; /* non-zero: ignore transparent nodes for this query (rgdb_engine_set_transparency) */
 } RgdbQueryParams;
 
 uint32_t rgdb_abi_version(void);
@@ -56,6 +57,13 @@ RgdbHandle *rgdb_engine_new(uint32_t n_nodes, const RgdbEdge *edges, size_t n_ed
                             const char *const *relation_names, size_t n_relations,
                             const float *similarity, const RgdbTransitionConfig *cfg);
 void rgdb_engine_free(RgdbHandle *engine);
+
+/* Make nodes transparent: node i keeps the share 1 - transparency[i] of the light that reaches it and hands
+ * the rest straight on to its neighbours within the same hop. A fully transparent node costs no hop and is never
+ * an answer: use it for rows that only link two things that matter. n must be the engine's node count; values
+ * are clamped to [0,1]; all zeros (or n 0) clears it. Not thread-safe: call before the handle is shared.
+ * A query with params->opaque set ignores it. 0 on success. */
+int32_t rgdb_engine_set_transparency(RgdbHandle *engine, const float *transparency, size_t n);
 
 /* Estimated heap held by the engine's graph, in bytes. */
 size_t rgdb_engine_heap_bytes(const RgdbHandle *engine);

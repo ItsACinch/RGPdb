@@ -257,6 +257,8 @@ impl RgdbEngine {
     }
 
     pub fn graph(&self) -> &Graph { &self.graph }
+    /// For set-up before the engine is shared (for example `Graph::set_transparency`).
+    pub fn graph_mut(&mut self) -> &mut Graph { &mut self.graph }
     pub fn vocab(&self) -> Arc<RelationVocab> { self.vocab.load_full() }
     pub fn matrix(&self) -> Vec<f32> { self.vocab().matrix().to_vec() }
     pub fn counts_snapshot(&self) -> Vec<f32> { self.store.lock().unwrap().counts().to_vec() }
@@ -490,7 +492,7 @@ mod tests {
         RgdbEngine::new(g, prior, cfg)
     }
 
-    fn params() -> PropagationParams { PropagationParams { max_depth: 4, min_intensity: 0.0, depth_weights: None, schedule: None } }
+    fn params() -> PropagationParams { PropagationParams { max_depth: 4, min_intensity: 0.0, depth_weights: None, schedule: None, opaque: false } }
 
     #[test]
     fn cold_start_matrix_is_uniform() {
@@ -528,6 +530,27 @@ mod tests {
     }
 
     #[test]
+    fn feedback_learns_through_a_transparent_node() {
+        // 0 -A-> 1 -B-> 2, node 1 transparent: 2 is one hop from 0, and a good answer there credits A -> B
+        let e = |dst, relation| (dst, EdgeProps { attenuation: 0.0, relation, is_portal: false });
+        let g = Graph::from_adjacency(3, vec![vec![e(1, 0)], vec![e(2, 1)], vec![]], NodeProps::default()).unwrap();
+        let vocab = RelationVocab::new(vec!["A".into(), "B".into()], vec![1.0, 0.5, 0.5, 1.0]).unwrap();
+        let mut eng = RgdbEngine::new(g, vocab, TransitionConfig::default());
+        eng.graph_mut().set_transparency(vec![0.0, 1.0, 0.0]).unwrap();
+        let p = PropagationParams { max_depth: 1, min_intensity: 0.0, depth_weights: None, schedule: None, opaque: false };
+        let r = eng.query(&[(0, 1.0)], Some(0), None, &p);
+        assert_eq!(r.ranked.iter().map(|x| x.0).collect::<Vec<_>>(), vec![0, 2], "node 1 keeps nothing");
+        let before = eng.counts_snapshot();
+        eng.record_feedback(r.query_id, 2, 1.0).unwrap();
+        let after = eng.counts_snapshot();
+        assert!(after[1] > before[1], "A -> B gained a count: {before:?} -> {after:?}");
+        // node 1 is not an answer, and an opaque query cannot reach node 2 in one hop
+        assert!(matches!(eng.record_feedback(r.query_id, 1, 1.0), Err(FeedbackError::TargetUnreachable(1))));
+        let r = eng.query(&[(0, 1.0)], Some(0), None, &PropagationParams { opaque: true, ..p });
+        assert!(matches!(eng.record_feedback(r.query_id, 2, 1.0), Err(FeedbackError::TargetUnreachable(2))));
+    }
+
+    #[test]
     fn feedback_on_unreachable_target_errors() {
         // seed at node 2 (a sink): nothing is reachable
         let e = engine(0);
@@ -560,7 +583,7 @@ mod tests {
         assert_eq!(e.vocab().similarity(0, 1), 1.0);
         assert_eq!(e.vocab().similarity(0, 2), 1.0);
 
-        let p = PropagationParams { max_depth: 2, min_intensity: 0.0, depth_weights: None, schedule: None };
+        let p = PropagationParams { max_depth: 2, min_intensity: 0.0, depth_weights: None, schedule: None, opaque: false };
         let r = e.query(&[(0, 1.0)], Some(0), None, &p);
         e.record_feedback(r.query_id, 2, 100.0).unwrap();
 
@@ -670,7 +693,7 @@ mod tests {
             prior,
             TransitionConfig { rebuild_every_n: 0, ..TransitionConfig::default() },
         );
-        let p = PropagationParams { max_depth: 2, min_intensity: 0.0, depth_weights: None, schedule: None };
+        let p = PropagationParams { max_depth: 2, min_intensity: 0.0, depth_weights: None, schedule: None, opaque: false };
 
         // 1) Issue the query first: it captures the uniform vocab.
         let q1 = e.query(&[(0, 1.0)], Some(0), None, &p);
@@ -717,7 +740,7 @@ mod tests {
             },
         );
         // Caller passes None -> engine applies its terminal(2) default (max_depth 4 matches).
-        let p = PropagationParams { max_depth: 4, min_intensity: 0.0, depth_weights: None, schedule: None };
+        let p = PropagationParams { max_depth: 4, min_intensity: 0.0, depth_weights: None, schedule: None, opaque: false };
         let r = e.query(&[(0, 1.0)], Some(0), None, &p);
         assert_eq!(r.ranked.first().map(|x| x.0), Some(2), "terminal(2) default ranks node 2 first");
     }
@@ -732,6 +755,7 @@ mod tests {
             min_intensity: 0.0,
             depth_weights: Some(DepthWeights::terminal(4, 1).unwrap()),
             schedule: None,
+            opaque: false,
         };
         let r = e.query(&[(0, 1.0)], Some(0), None, &p);
         assert_eq!(r.ranked.first().map(|x| x.0), Some(1), "caller terminal(1) ranks node 1 first");
@@ -750,7 +774,7 @@ mod tests {
             TransitionConfig { rebuild_every_n: 0, ..TransitionConfig::default() },
             EngineConfig { depth_profile_learning: true, ..EngineConfig::default() },
         );
-        let p = PropagationParams { max_depth: 4, min_intensity: 0.0, depth_weights: None, schedule: None };
+        let p = PropagationParams { max_depth: 4, min_intensity: 0.0, depth_weights: None, schedule: None, opaque: false };
         let r = e.query(&[(0, 1.0)], Some(0), Some(2), &p);
         assert_eq!(r.ranked.first().map(|x| x.0), Some(2), "cold hop_hint=2 == terminal(2)");
 
@@ -771,7 +795,7 @@ mod tests {
     fn query_without_hop_hint_is_unchanged() {
         // hop_hint = None must reproduce the pre-feature behavior (config default path).
         let e = engine(0);
-        let p = PropagationParams { max_depth: 4, min_intensity: 0.0, depth_weights: None, schedule: None };
+        let p = PropagationParams { max_depth: 4, min_intensity: 0.0, depth_weights: None, schedule: None, opaque: false };
         let r = e.query(&[(0, 1.0)], Some(0), None, &p);
         assert!(!r.ranked.is_empty());
         assert!(r.query_id > 0);
@@ -782,7 +806,7 @@ mod tests {
         // Default engine (depth_profile_learning = false): feedback must NOT move the
         // hop_hint weights off terminal(k). Node 1 (depth 1) stays scored 0 under hop_hint=2.
         let e = engine(0); // default config -> learning off
-        let p = PropagationParams { max_depth: 4, min_intensity: 0.0, depth_weights: None, schedule: None };
+        let p = PropagationParams { max_depth: 4, min_intensity: 0.0, depth_weights: None, schedule: None, opaque: false };
         for _ in 0..40 {
             let q = e.query(&[(0, 1.0)], Some(0), Some(2), &p);
             let _ = e.record_feedback(q.query_id, 1, 1.0);
@@ -807,7 +831,7 @@ mod tests {
             TransitionConfig { rebuild_every_n: 0, ..TransitionConfig::default() },
             EngineConfig { reranker_enabled: true, ..EngineConfig::default() },
         );
-        let p = PropagationParams { max_depth: 2, min_intensity: 0.0, depth_weights: None, schedule: None };
+        let p = PropagationParams { max_depth: 2, min_intensity: 0.0, depth_weights: None, schedule: None, opaque: false };
 
         // Cold: reranker is identity, so ranking is whatever diffusion produced.
         let r0 = e.query(&[(0, 1.0)], Some(0), None, &p);
@@ -838,7 +862,7 @@ mod tests {
             NodeProps::default()).unwrap();
         let prior = RelationVocab::with_names_uniform(vec!["A".into()]);
         let e = RgdbEngine::new(g, prior, TransitionConfig { rebuild_every_n: 0, ..TransitionConfig::default() });
-        let p = PropagationParams { max_depth: 2, min_intensity: 0.0, depth_weights: None, schedule: None };
+        let p = PropagationParams { max_depth: 2, min_intensity: 0.0, depth_weights: None, schedule: None, opaque: false };
 
         let cold = e.query(&[(0, 1.0)], Some(0), None, &p);
         let cold_ranked = cold.ranked.clone();
@@ -866,7 +890,7 @@ mod tests {
         let e = RgdbEngine::with_engine_config(
             g, prior, TransitionConfig { rebuild_every_n: 0, ..TransitionConfig::default() }, cfg.clone(),
         );
-        let p = PropagationParams { max_depth: 4, min_intensity: 0.0, depth_weights: None, schedule: Some(vec![0, 1]) };
+        let p = PropagationParams { max_depth: 4, min_intensity: 0.0, depth_weights: None, schedule: Some(vec![0, 1]), opaque: false };
         for _ in 0..20 {
             let r = e.query(&[(0, 1.0)], Some(0), Some(2), &p);
             e.record_feedback(r.query_id, 2, 1.0).unwrap();
@@ -909,7 +933,7 @@ mod tests {
         };
         let ab = || vec!["A".to_string(), "B".to_string()];
         let e = fresh(ab());
-        let p = PropagationParams { max_depth: 4, min_intensity: 0.0, depth_weights: None, schedule: None };
+        let p = PropagationParams { max_depth: 4, min_intensity: 0.0, depth_weights: None, schedule: None, opaque: false };
         for _ in 0..20 {
             let r = e.query(&[(0, 1.0)], None, Some(2), &p);
             e.record_feedback(r.query_id, 1, 1.0).unwrap();
@@ -949,7 +973,7 @@ mod tests {
         let e = RgdbEngine::with_engine_config(
             g, prior, TransitionConfig { rebuild_every_n: 0, ..TransitionConfig::default() }, trained_cfg,
         );
-        let p = PropagationParams { max_depth: 4, min_intensity: 0.0, depth_weights: None, schedule: None };
+        let p = PropagationParams { max_depth: 4, min_intensity: 0.0, depth_weights: None, schedule: None, opaque: false };
         // Feed back node 1 (a depth-1 answer), not node 2 (the depth-2/terminal(2) answer):
         // rewarding the terminal-favored node only ever reinforces the depth-2 mass that's
         // already the unique max, so weights_for(2) would stay bit-identical to cold and the
@@ -1048,7 +1072,7 @@ mod tests {
             TransitionConfig { rebuild_every_n: 0, ..TransitionConfig::default() },
             EngineConfig { reranker_enabled: true, ..EngineConfig::default() });
         let p = PropagationParams {
-            max_depth: 2, min_intensity: 0.0, depth_weights: None, schedule: Some(vec![0, 1]),
+            max_depth: 2, min_intensity: 0.0, depth_weights: None, schedule: Some(vec![0, 1]), opaque: false,
         };
         let r = e.query(&[(0, 1.0)], Some(0), None, &p);
         assert!(!r.ranked.is_empty());

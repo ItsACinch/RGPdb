@@ -13,6 +13,9 @@ You give RGDB a directed graph whose edges carry a **relation type** and an **at
 - each hop multiplies by the node's damping factor and by `similarity(relation arrived on, relation
   leaving by)`, so paths that change relation type fade;
 - contributions below `min_intensity` are pruned, and propagation stops at `max_depth` hops;
+- a node marked **transparent** (`rgdb_engine_set_transparency`) hands what reaches it straight on to its
+  neighbours within the same hop: it costs no hop and is never an answer. Use it for rows that only link two
+  things that matter (an ownership row between a person and a vehicle). A query with `opaque` set ignores it;
 - a node's score is `Σ depth_weights[k] · mass arriving at hop k`.
 
 The result is every reached node with its score: a ranked "what is related to this, and how strongly".
@@ -70,6 +73,6 @@ signature or a struct layout changes. Adding a new function doesn't require a bu
 existing one does.
 
 What the C API covers today: building an engine from edges, propagation queries with depth weights,
-a heap estimate, hinted queries with feedback learning (optionally per depth-profile class, `rgdb_engine_query_hinted_class`), and saving/restoring the learned state into an
+a heap estimate, transparent nodes (`rgdb_engine_set_transparency`, with a per-query `opaque` switch), hinted queries with feedback learning (optionally per depth-profile class, `rgdb_engine_query_hinted_class`), and saving/restoring the learned state into an
 engine built from edges (`rgdb_engine_save` / `rgdb_engine_restore`). Relation schedules and RAG aren't exposed yet. Add
 them here when an outside user needs them.

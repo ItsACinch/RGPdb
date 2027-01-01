@@ -122,7 +122,7 @@ fn main() {
 
     let vocab = RelationVocab::uniform(relations);
     let engine = RgdbEngine::new(graph, vocab, TransitionConfig::default());
-    let params = PropagationParams { max_depth, min_intensity: 1e-3, depth_weights: None, schedule: None };
+    let params = PropagationParams { max_depth, min_intensity: 1e-3, depth_weights: None, schedule: None, opaque: false };
 
     let stride = (nodes / iters.max(1)).max(1);
     let single: Vec<Vec<(NodeId, f32)>> =
