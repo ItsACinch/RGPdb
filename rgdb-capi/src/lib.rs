@@ -10,7 +10,8 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use rgdb_core::depth_weights::DepthWeights;
 use rgdb_core::engine::{EngineConfig, RgdbEngine};
 use rgdb_core::graph::{EdgeProps, Graph, NodeProps};
-use rgdb_core::propagation::PropagationParams;
+use rgdb_core::aggregate::aggregate;
+use rgdb_core::propagation::{explain, PropagationParams};
 use rgdb_core::relation::RelationVocab;
 use rgdb_core::transitions::TransitionConfig;
 
@@ -344,6 +345,165 @@ unsafe fn query(
         *out_query_id = res.query_id;
     }
     Ok(0)
+}
+
+/// One explained target: its strongest single path from a seed. Its hops are
+/// `hops[first_hop .. first_hop + n_hops]` of the hop array returned alongside.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RgdbPath {
+    pub target: u32,
+    pub seed: u32,
+    pub mass: f32,
+    pub first_hop: u32,
+    pub n_hops: u32,
+}
+
+/// One hop of a path: the edge `relation` taken to arrive at `node`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RgdbHop {
+    pub node: u32,
+    pub relation: u16,
+}
+
+/// Two member nodes and how strongly the graph ties them (`a < b`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RgdbPair {
+    pub a: u32,
+    pub b: u32,
+    pub weight: f32,
+    pub count: u32,
+}
+
+/// Why each target ranked: its strongest single typed path from a seed, under the engine's current
+/// relation similarity. Targets no path reaches above `params.min_intensity` are left out, so pass a
+/// lower `min_intensity` than the query used. `depth_weights` picks which arrival depth wins.
+/// On success (0) release both arrays with `rgdb_paths_free`.
+///
+/// # Safety
+/// `seeds` / `targets` valid for their lengths; `params` and the four out pointers non-NULL and valid.
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn rgdb_engine_explain(
+    h: *const RgdbHandle,
+    seeds: *const RgdbScored,
+    n_seeds: usize,
+    params: *const RgdbQueryParams,
+    targets: *const u32,
+    n_targets: usize,
+    out_paths: *mut *mut RgdbPath,
+    out_n_paths: *mut usize,
+    out_hops: *mut *mut RgdbHop,
+    out_n_hops: *mut usize,
+) -> i32 {
+    guard(1, || {
+        let h = h.as_ref().ok_or("engine is NULL")?;
+        let p = params.as_ref().ok_or("params is NULL")?;
+        if out_paths.is_null() || out_n_paths.is_null() || out_hops.is_null() || out_n_hops.is_null() {
+            return Err("an out pointer is NULL".into());
+        }
+        let seeds: Vec<(u32, f32)> = slice(seeds, n_seeds, "seeds")?.iter().map(|s| (s.node, s.score)).collect();
+        let targets = slice(targets, n_targets, "targets")?;
+        let max_depth = p.max_depth as usize;
+        let dw = slice(p.depth_weights, p.n_depth_weights, "depth_weights")?;
+        let depth_weights = if dw.is_empty() {
+            None
+        } else {
+            Some(DepthWeights::from_vec(dw.to_vec(), max_depth).map_err(|e| format!("depth_weights: {e}"))?)
+        };
+        let params = PropagationParams { max_depth, min_intensity: p.min_intensity, depth_weights, schedule: None };
+        let found = explain(h.engine.graph(), &h.engine.vocab(), &seeds, None, &params, targets);
+        let mut hops: Vec<RgdbHop> = Vec::new();
+        let paths: Box<[RgdbPath]> = found
+            .into_iter()
+            .map(|f| {
+                let first_hop = hops.len() as u32;
+                hops.extend(f.hops.iter().map(|&(relation, node)| RgdbHop { node, relation }));
+                RgdbPath { target: f.target, seed: f.seed, mass: f.mass, first_hop, n_hops: f.hops.len() as u32 }
+            })
+            .collect();
+        let hops = hops.into_boxed_slice();
+        *out_n_paths = paths.len();
+        *out_paths = Box::into_raw(paths) as *mut RgdbPath;
+        *out_n_hops = hops.len();
+        *out_hops = Box::into_raw(hops) as *mut RgdbHop;
+        Ok(0)
+    })
+}
+
+/// # Safety
+/// The four values are exactly what one `rgdb_engine_explain` call returned, not freed before.
+#[no_mangle]
+pub unsafe extern "C" fn rgdb_paths_free(paths: *mut RgdbPath, n_paths: usize, hops: *mut RgdbHop, n_hops: usize) {
+    if !paths.is_null() {
+        drop(Box::from_raw(std::ptr::slice_from_raw_parts_mut(paths, n_paths)));
+    }
+    if !hops.is_null() {
+        drop(Box::from_raw(std::ptr::slice_from_raw_parts_mut(hops, n_hops)));
+    }
+}
+
+/// Roll the graph up to weighted pairs of `members` (the nodes an explore view draws). Every other
+/// node is evidence: one whose out-edges reach `m >= 2` members adds `weight / (m - 1)` to each pair;
+/// a direct edge between two members adds 1. `via` (NULL / 0 = every relation) limits which relations
+/// tie a node to a member. `node_weights` (NULL / 0 = all 1.0, else one per node) is what each node
+/// counts for; 0 removes it as member and as evidence, which is how a caller applies visibility, a date
+/// window or its own weighting. Heaviest first; `top` keeps that many (0 = all).
+/// On success (0) release `*out` with `rgdb_pairs_free`.
+///
+/// # Safety
+/// `members`, `via`, `node_weights` valid for their lengths; `out`, `out_len` non-NULL and valid.
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn rgdb_engine_aggregate(
+    h: *const RgdbHandle,
+    members: *const u32,
+    n_members: usize,
+    via: *const u16,
+    n_via: usize,
+    node_weights: *const f32,
+    n_node_weights: usize,
+    top: usize,
+    out: *mut *mut RgdbPair,
+    out_len: *mut usize,
+) -> i32 {
+    guard(1, || {
+        let h = h.as_ref().ok_or("engine is NULL")?;
+        if out.is_null() || out_len.is_null() {
+            return Err("out / out_len is NULL".into());
+        }
+        let g = h.engine.graph();
+        let members = slice(members, n_members, "members")?;
+        let via = slice(via, n_via, "via")?;
+        let weights = slice(node_weights, n_node_weights, "node_weights")?;
+        if !weights.is_empty() && weights.len() != g.num_nodes() {
+            return Err(format!("node_weights has {} entries, the graph has {} nodes", weights.len(), g.num_nodes()));
+        }
+        let pairs: Box<[RgdbPair]> = aggregate(
+            g,
+            members,
+            if via.is_empty() { None } else { Some(via) },
+            if weights.is_empty() { None } else { Some(weights) },
+            top,
+        )
+        .into_iter()
+        .map(|p| RgdbPair { a: p.a, b: p.b, weight: p.weight, count: p.count })
+        .collect();
+        *out_len = pairs.len();
+        *out = Box::into_raw(pairs) as *mut RgdbPair;
+        Ok(0)
+    })
+}
+
+/// # Safety
+/// `p` / `len` are exactly what `rgdb_engine_aggregate` returned, not freed before.
+#[no_mangle]
+pub unsafe extern "C" fn rgdb_pairs_free(p: *mut RgdbPair, len: usize) {
+    if !p.is_null() {
+        drop(Box::from_raw(std::ptr::slice_from_raw_parts_mut(p, len)));
+    }
 }
 
 /// # Safety

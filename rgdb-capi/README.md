@@ -73,3 +73,13 @@ What the C API covers today: building an engine from edges, propagation queries 
 a heap estimate, hinted queries with feedback learning (optionally per depth-profile class, `rgdb_engine_query_hinted_class`), and saving/restoring the learned state into an
 engine built from edges (`rgdb_engine_save` / `rgdb_engine_restore`). Relation schedules and RAG aren't exposed yet. Add
 them here when an outside user needs them.
+
+## Explaining a result and exploring the graph
+
+- `rgdb_engine_explain` answers "why did this node rank": for each target it returns the strongest single
+  typed path from a seed (seed, then relation and node per hop). It walks the same hop rule as a query and
+  uses the engine's learned relation similarity. Pass a lower `min_intensity` than the query used: a query
+  prunes on summed mass, a single path carries less.
+- `rgdb_engine_aggregate` rolls the graph up to weighted pairs of the nodes you choose to draw (people,
+  projects). Every other node is evidence for the pairs it links. The per-node weight array is where you
+  apply visibility, a date window or your own weighting: a node with weight 0 does not exist for that call.

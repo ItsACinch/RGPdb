@@ -211,3 +211,45 @@ c8 {c8:?}");
     assert_eq!(ratio(&c9), ratio(&shared));
     unsafe { rgdb_engine_free(h) };
 }
+
+#[test]
+fn explain_and_aggregate_match_rust_api() {
+    let es = edges();
+    let h = new_engine(4, &es, &NAMES);
+    assert!(!h.is_null(), "{}", last_error());
+    let seeds = [RgdbScored { node: 0, score: 1.0 }];
+    let p = RgdbQueryParams { max_depth: 3, min_intensity: 1e-6, depth_weights: std::ptr::null(), n_depth_weights: 0 };
+
+    let targets = [2u32, 0, 9];
+    let (mut paths, mut n_paths, mut hops, mut n_hops) = (std::ptr::null_mut(), 0usize, std::ptr::null_mut(), 0usize);
+    let rc = unsafe {
+        rgdb_engine_explain(h, seeds.as_ptr(), 1, &p, targets.as_ptr(), 3, &mut paths, &mut n_paths, &mut hops, &mut n_hops)
+    };
+    assert_eq!(rc, 0, "{}", last_error());
+    let (ps, hs) = unsafe { (std::slice::from_raw_parts(paths, n_paths), std::slice::from_raw_parts(hops, n_hops)) };
+    // 0 -a-> 1 -a-> 2; a seed explains itself with no hops; node 9 does not exist
+    assert_eq!((ps.len(), ps[0].target, ps[0].seed, ps[0].first_hop, ps[0].n_hops), (2, 2, 0, 0, 2));
+    assert_eq!(hs, [RgdbHop { node: 1, relation: 0 }, RgdbHop { node: 2, relation: 0 }]);
+    assert_eq!((ps[1].target, ps[1].n_hops, ps[1].mass), (0, 0, 1.0));
+    unsafe { rgdb_paths_free(paths, n_paths, hops, n_hops) };
+
+    // members 0 and 2: node 1 links both (a^-1 to 0, a to 2); node 3 links only 0
+    let run = |via: &[u16], weights: &[f32]| {
+        let members = [0u32, 2];
+        let (mut out, mut len) = (std::ptr::null_mut(), 0usize);
+        let rc = unsafe {
+            rgdb_engine_aggregate(h, members.as_ptr(), 2, via.as_ptr(), via.len(), weights.as_ptr(), weights.len(), 0, &mut out, &mut len)
+        };
+        if rc != 0 {
+            return Err(last_error());
+        }
+        let v = unsafe { std::slice::from_raw_parts(out, len) }.to_vec();
+        unsafe { rgdb_pairs_free(out, len) };
+        Ok(v)
+    };
+    assert_eq!(run(&[], &[]).unwrap(), vec![RgdbPair { a: 0, b: 2, weight: 1.0, count: 1 }]);
+    assert_eq!(run(&[0], &[]).unwrap(), vec![]); // over `a` alone node 1 reaches only node 2
+    assert_eq!(run(&[], &[1.0, 2.5, 1.0, 1.0]).unwrap()[0].weight, 2.5);
+    assert!(run(&[], &[1.0]).unwrap_err().contains("node_weights"));
+    unsafe { rgdb_engine_free(h) };
+}

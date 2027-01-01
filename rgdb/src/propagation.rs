@@ -301,6 +301,122 @@ pub fn propagate_layered(
     LayeredResult { per_depth, dominant_incoming }
 }
 
+/// The single strongest path from a seed to a target: the "why" behind a ranked node.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ExplainedPath {
+    pub target: NodeId,
+    pub seed: NodeId,
+    /// Mass this one path delivers, un-weighted by depth (a share of the node's total, not all of it).
+    pub mass: f32,
+    /// `(relation, node)` per hop, seed-first; empty when the target is itself a seed.
+    pub hops: Vec<(RelationId, NodeId)>,
+}
+
+/// For each target, the strongest single path from any seed, under the same hop rule as
+/// `propagate_layered` (reflection, attenuation, refraction or schedule). `depth_weights` picks
+/// which arrival depth wins for a target; the reported `mass` stays raw.
+/// A target whose best single path falls below `min_intensity` gets no entry: the ranking walk
+/// prunes on summed mass, so pass a lower `min_intensity` here than the query used.
+pub fn explain(
+    graph: &Graph,
+    vocab: &RelationVocab,
+    seeds: &[(NodeId, f32)],
+    query_relation: Option<RelationId>,
+    params: &PropagationParams,
+    targets: &[NodeId],
+) -> Vec<ExplainedPath> {
+    type Layer = HashMap<FrontierKey, (f32, Option<FrontierKey>)>; // state -> (best path mass, predecessor)
+    let n = graph.num_nodes();
+    let mut first: Layer = HashMap::new();
+    for &(s, m) in seeds {
+        if (s as usize) < n && m >= params.min_intensity {
+            let e = first.entry((s, query_relation)).or_insert((m, None));
+            e.0 = e.0.max(m);
+        }
+    }
+    let mut layers: Vec<Layer> = vec![first];
+    let mut denom_cache: HashMap<NodeId, f32> = HashMap::new();
+    for depth in 0..params.max_depth {
+        let mut next: Layer = HashMap::new();
+        for (&(u, r_in), &(mass, _)) in layers[depth].iter() {
+            let props = graph.node_props()[u as usize];
+            if props.reflection <= 0.0 {
+                continue;
+            }
+            let denom = *denom_cache.entry(u).or_insert_with(|| {
+                let mut s = 0.0f32;
+                for (_v, ep) in graph.neighbors(u) {
+                    s += (1.0 - ep.attenuation).max(0.0);
+                }
+                s
+            });
+            if denom <= 0.0 {
+                continue;
+            }
+            for (v, ep) in graph.neighbors(u) {
+                let base = (1.0 - ep.attenuation).max(0.0);
+                let sim_term = match params.schedule.as_deref() {
+                    Some(s) if depth < s.len() => {
+                        if ep.relation == s[depth] { 1.0 } else { SCHEDULE_FLOOR }
+                    }
+                    _ => {
+                        let sim = r_in.map_or(1.0, |a| vocab.similarity(a, ep.relation));
+                        if props.refraction_index == 1.0 { sim } else { sim.powf(props.refraction_index) }
+                    }
+                };
+                let transmitted = mass * props.reflection * (base / denom) * sim_term;
+                if transmitted <= 0.0 || transmitted < params.min_intensity {
+                    continue;
+                }
+                let from = Some((u, r_in));
+                let e = next.entry((v, Some(ep.relation))).or_insert((0.0, None));
+                // ties break on the predecessor key, so the result does not depend on map order
+                if transmitted > e.0 || (transmitted == e.0 && from < e.1) {
+                    *e = (transmitted, from);
+                }
+            }
+        }
+        if next.is_empty() {
+            break;
+        }
+        layers.push(next);
+    }
+
+    let weights = params.depth_weights.as_ref().map(|w| w.as_slice());
+    let want: hashbrown::HashSet<NodeId> = targets.iter().copied().collect();
+    let mut best: HashMap<NodeId, (f32, usize, FrontierKey)> = HashMap::new(); // node -> (score, depth, state)
+    for (d, layer) in layers.iter().enumerate() {
+        let w = weights.and_then(|w| w.get(d)).copied().unwrap_or(1.0);
+        for (&key, &(mass, _)) in layer.iter() {
+            let score = mass * w;
+            if score <= 0.0 || !want.contains(&key.0) {
+                continue;
+            }
+            let better = best.get(&key.0).map_or(true, |b| {
+                score > b.0 || (score == b.0 && (d, key) < (b.1, b.2))
+            });
+            if better {
+                best.insert(key.0, (score, d, key));
+            }
+        }
+    }
+
+    targets
+        .iter()
+        .filter_map(|&t| {
+            let &(_, depth, mut key) = best.get(&t)?;
+            let mass = layers[depth][&key].0;
+            let mut hops = Vec::with_capacity(depth);
+            for d in (1..=depth).rev() {
+                hops.push((key.1?, key.0));
+                key = layers[d][&key].1?;
+            }
+            hops.reverse();
+            Some(ExplainedPath { target: t, seed: key.0, mass, hops })
+        })
+        .collect()
+}
+
 /// Convert intensity to a "light distance": d = -log(I + eps).
 pub fn intensity_to_distance(intensities: &[f32], eps: f32) -> Vec<f32> {
     intensities
@@ -499,6 +615,32 @@ mod tests {
                 assert!((collapsed - want).abs() < 1e-5, "node {v}: {collapsed} != {want}");
             }
         }
+    }
+
+    #[test]
+    fn explain_returns_the_strongest_typed_path() {
+        // 0 -A-> 1 -A-> 3 (same relation twice) and 0 -A-> 2 -B-> 3 (changes relation). With A~B = 0.1 the
+        // first path carries more mass, so it is the explanation for node 3.
+        let e = |dst: u32, relation: u16| (dst, EdgeProps { attenuation: 0.0, relation, is_portal: false });
+        let g = Graph::from_adjacency(
+            4, vec![vec![e(1, 0), e(2, 0)], vec![e(3, 0)], vec![e(3, 1)], vec![]], NodeProps::default()).unwrap();
+        let vocab = RelationVocab::new(vec!["A".into(), "B".into()], vec![1.0, 0.1, 0.1, 1.0]).unwrap();
+        let p = PropagationParams { max_depth: 3, min_intensity: 1e-9, depth_weights: None, schedule: None };
+        let seeds = [(0u32, 1.0f32)];
+        let paths = explain(&g, &vocab, &seeds, None, &p, &[3, 0, 2]);
+        assert_eq!(paths.len(), 3);
+        assert_eq!((paths[0].target, paths[0].seed), (3, 0));
+        assert_eq!(paths[0].hops, vec![(0, 1), (0, 3)]);
+        assert!(paths[1].hops.is_empty() && paths[1].mass == 1.0); // a seed explains itself
+        assert_eq!(paths[2].hops, vec![(0, 2)]);
+        // one path never carries more than the node's summed mass, and here node 3 has two paths
+        let total = propagate(&g, &vocab, &seeds, None, &p)[&3];
+        assert!(paths[0].mass < total && paths[0].mass > total / 2.0);
+        // a schedule that expects B on the second hop flips the explanation to the other path
+        let scheduled = PropagationParams { schedule: Some(vec![0, 1]), ..p.clone() };
+        assert_eq!(explain(&g, &vocab, &seeds, None, &scheduled, &[3])[0].hops, vec![(0, 2), (1, 3)]);
+        // unreachable or out-of-range targets are skipped
+        assert!(explain(&g, &vocab, &[(3, 1.0)], None, &p, &[0, 99]).is_empty());
     }
 
     #[test]

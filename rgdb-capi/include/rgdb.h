@@ -79,6 +79,49 @@ int32_t rgdb_engine_query_hinted_class(const RgdbHandle *engine, const RgdbScore
                                        const RgdbQueryParams *params, uint32_t hop_hint, uint32_t profile_class,
                                        RgdbScored **out, size_t *out_len, uint64_t *out_query_id);
 
+/* One explained target: its strongest single path from a seed. Its hops are
+ * hops[first_hop .. first_hop + n_hops] of the hop array returned alongside (0 hops: the target is a seed). */
+typedef struct {
+    uint32_t target;
+    uint32_t seed;
+    float mass;         /* what this one path delivers: a share of the node's score, not all of it */
+    uint32_t first_hop;
+    uint32_t n_hops;
+} RgdbPath;
+
+/* One hop of a path: the edge `relation` taken to arrive at `node`. */
+typedef struct {
+    uint32_t node;
+    uint16_t relation;
+} RgdbHop;
+
+/* Why each target ranked: its strongest single typed path from a seed, under the engine's current relation
+ * similarity. Targets no path reaches above params->min_intensity are left out, so pass a lower min_intensity
+ * than the query used. On success (0) release both arrays with rgdb_paths_free. */
+int32_t rgdb_engine_explain(const RgdbHandle *engine, const RgdbScored *seeds, size_t n_seeds,
+                            const RgdbQueryParams *params, const uint32_t *targets, size_t n_targets,
+                            RgdbPath **out_paths, size_t *out_n_paths, RgdbHop **out_hops, size_t *out_n_hops);
+void rgdb_paths_free(RgdbPath *paths, size_t n_paths, RgdbHop *hops, size_t n_hops);
+
+/* Two member nodes and how strongly the graph ties them (a < b). */
+typedef struct {
+    uint32_t a;
+    uint32_t b;
+    float weight;
+    uint32_t count; /* evidence nodes behind the weight, plus one for a direct member-to-member edge */
+} RgdbPair;
+
+/* Roll the graph up to weighted pairs of `members` (the nodes an explore view draws). Every other node is
+ * evidence: one whose out-edges reach m >= 2 members adds weight / (m - 1) to each pair; a direct edge between
+ * two members adds 1. via (NULL / 0 = every relation) limits which relations tie a node to a member.
+ * node_weights (NULL / 0 = all 1.0, else one per node) is what each node counts for; 0 removes it as member and
+ * as evidence, which is how a caller applies visibility, a date window or its own weighting.
+ * Heaviest first; top keeps that many (0 = all). On success (0) release *out with rgdb_pairs_free. */
+int32_t rgdb_engine_aggregate(const RgdbHandle *engine, const uint32_t *members, size_t n_members,
+                              const uint16_t *via, size_t n_via, const float *node_weights, size_t n_node_weights,
+                              size_t top, RgdbPair **out, size_t *out_len);
+void rgdb_pairs_free(RgdbPair *p, size_t len);
+
 /* Report target as a good (signal > 0) or wrong (< 0) answer to query_id; the engine learns
  * relation transitions and per-hop depth weighting from it. 0 on success. */
 int32_t rgdb_engine_feedback(const RgdbHandle *engine, uint64_t query_id, uint32_t target, float signal);

@@ -1,4 +1,5 @@
 pub mod graph;
+pub mod aggregate;
 pub mod propagation;
 pub mod depth_weights;
 pub mod depth_profile;
